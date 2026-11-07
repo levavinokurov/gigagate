@@ -18,8 +18,10 @@
 //   GIGACHAT_AUTH_KEY   the authorization key from the GigaChat personal page (Base64 of client_id:secret) — needed
 //   GIGACHAT_SCOPE      GIGACHAT_API_PERS (default, individuals), GIGACHAT_API_B2B or GIGACHAT_API_CORP
 //   GIGACHAT_PORT       the local port, 8790 by default (listens on 127.0.0.1 only)
-//   GIGACHAT_INSECURE   1 — do not check GigaChat's certificate (its certificate is signed by the Russian Trusted
-//                       Root CA; without that root installed in Windows the connection fails)
+//   GIGACHAT_CA         a file with the root certificate GigaChat's certificate is signed by (the Russian Trusted
+//                       Root CA, PEM or DER); by default russian_trusted_root_ca.crt next to the program. It is
+//                       trusted for this program's connections only, besides the roots of Windows; the certificate
+//                       is still checked (without that root the connection fails, unless Windows has it installed)
 //   GIGACHAT_OAUTH_URL, GIGACHAT_API_URL   other addresses, if Sber moves them
 
 use serde_json::{json, Map, Value};
@@ -128,8 +130,9 @@ fn upstream_error(what: &str, e: ureq::Error) -> (u16, String) {
         }
         ureq::Error::Transport(t) => {
             let s = t.to_string();
-            let hint = if s.to_lowercase().contains("certificate") || s.contains("0x800B0109") || s.contains("CERT") {
-                " — нет корневого сертификата Минцифры (Russian Trusted Root CA): установите его в Windows или запустите с GIGACHAT_INSECURE=1"
+            let low = s.to_lowercase();
+            let hint = if low.contains("certificate") || low.contains("сертификат") || s.contains("-2146762487") || s.contains("0x800B0109") {
+                " — нет корневого сертификата Минцифры (Russian Trusted Root CA): положите russian_trusted_root_ca.crt рядом с программой (или укажите его в GIGACHAT_CA)"
             } else {
                 ""
             };
@@ -537,8 +540,22 @@ fn main() {
         eprintln!("Нет ключа: задайте переменную окружения GIGACHAT_AUTH_KEY (ключ авторизации из личного кабинета GigaChat).");
         std::process::exit(2);
     }
-    let insecure = env("GIGACHAT_INSECURE", "0") == "1";
-    let tls = native_tls::TlsConnector::builder().danger_accept_invalid_certs(insecure).build().expect("TLS");
+    // The Russian Trusted Root CA, added to the roots this program trusts (Windows' own stay; nothing is installed).
+    let ca_path = std::env::var("GIGACHAT_CA").ok().filter(|p| !p.trim().is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| {
+        std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("russian_trusted_root_ca.crt"))).unwrap_or_default()
+    });
+    let mut tls = native_tls::TlsConnector::builder();
+    let mut ca_note = String::from(", без своего корневого сертификата");
+    if let Ok(bytes) = std::fs::read(&ca_path) {
+        match native_tls::Certificate::from_pem(&bytes).or_else(|_| native_tls::Certificate::from_der(&bytes)) {
+            Ok(c) => {
+                tls.add_root_certificate(c);
+                ca_note = format!(", корневой сертификат: {}", ca_path.display());
+            }
+            Err(e) => eprintln!("Не удалось прочитать сертификат {}: {e}", ca_path.display()),
+        }
+    }
+    let tls = tls.build().expect("TLS");
     let http = ureq::AgentBuilder::new()
         .tls_connector(Arc::new(tls))
         .timeout_connect(Duration::from_secs(15))
@@ -559,7 +576,7 @@ fn main() {
             std::process::exit(1);
         }
     };
-    eprintln!("gigachat-openai: http://{addr}/v1 (GigaChat, {}{})", cfg.scope, if insecure { ", без проверки сертификата" } else { "" });
+    eprintln!("gigachat-openai: http://{addr}/v1 (GigaChat, {}{ca_note})", cfg.scope);
     let st = Arc::new(State { cfg, http, token: Mutex::new(None) });
     for rq in server.incoming_requests() {
         let st = st.clone();
