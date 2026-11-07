@@ -1,0 +1,19 @@
+[package]
+name = "gigachat-openai"
+version = "0.1.0"
+edition = "2021"
+description = "A local OpenAI-compatible server in front of the GigaChat API"
+
+[dependencies]
+tiny_http = "0.12"
+ureq = { version = "2", default-features = false, features = ["native-tls", "json"] }
+native-tls = "0.2"
+serde_json = "1"
+getrandom = "0.2"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"
