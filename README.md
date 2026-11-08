@@ -25,6 +25,9 @@
 Другие настройки, тоже переменными окружения:
 - `GIGACHAT_SCOPE` — `GIGACHAT_API_PERS` (физлица, по умолчанию), `GIGACHAT_API_B2B` или `GIGACHAT_API_CORP`.
 - `GIGACHAT_PORT` — порт, по умолчанию `8790`.
+- `GIGACHAT_API_URL` — адрес API, по умолчанию `https://api.giga.chat/v1`.
+
+**Очередь.** Бесплатный тариф отвечает только на один запрос за раз, на второй одновременный приходит ошибка 429. Поэтому конвертор пускает к GigaChat по одному запросу, потоковый держит очередь до конца. Если 429 всё-таки пришёл, конвертор сам ждёт и повторяет, всего около минуты.
 
 ## DNR AI
 
@@ -32,11 +35,11 @@
 - адрес — `http://127.0.0.1:8790/v1`;
 - ключ — любой, например `local`.
 
-Модели (`GigaChat-2`, `GigaChat-2-Pro`, `GigaChat-2-Max`) появятся в списке сами.
+Модели появятся в списке сами. Лучшая — `GigaChat-3-Ultra`. Её, как и `GigaChat-3-Pro` и `GigaChat-3-Lightning`, Сбер даёт только по новому адресу `https://api.giga.chat`: конвертор ходит туда по умолчанию с 08.11.2026. Старый адрес `gigachat.devices.sberbank.ru` показывает только модели второго поколения.
 
 ## OpenCode
 
-Сервис `gigachat` уже добавлен в `%USERPROFILE%\.config\opencode\opencode.json`. Модели называются `gigachat/GigaChat-2`, `gigachat/GigaChat-2-Pro`, `gigachat/GigaChat-2-Max`.
+Сервис `gigachat` уже добавлен в `%USERPROFILE%\.config\opencode\opencode.json`. Модели называются `gigachat/GigaChat-3-Ultra`, `gigachat/GigaChat-3-Pro`, `gigachat/GigaChat-3-Lightning`, `gigachat/GigaChat-2-Max` и так далее.
 
 ## Проверки
 

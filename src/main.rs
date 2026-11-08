@@ -25,7 +25,7 @@
 
 use serde_json::{json, Map, Value};
 use std::io::{BufRead, BufReader, Read};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 struct Config {
@@ -41,6 +41,30 @@ struct State {
     http: ureq::Agent,
     /// The access token and when it ends (ms since 1970).
     token: Mutex<Option<(String, u64)>>,
+    /// The free plan answers one request at a time: a chat request waits here for its turn.
+    busy: Mutex<bool>,
+    turn: Condvar,
+}
+
+/// A chat request's turn at GigaChat; the next one goes when this is dropped (a stream holds it to its end).
+struct Turn(Arc<State>);
+
+impl Turn {
+    fn take(st: &Arc<State>) -> Turn {
+        let mut b = st.busy.lock().unwrap();
+        while *b {
+            b = st.turn.wait(b).unwrap();
+        }
+        *b = true;
+        Turn(st.clone())
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        *self.0.busy.lock().unwrap() = false;
+        self.0.turn.notify_one();
+    }
 }
 
 fn env(name: &str, default: &str) -> String {
@@ -100,8 +124,9 @@ impl State {
     /// A request to the GigaChat API with the token; a refused token is renewed once.
     fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<ureq::Response, (u16, String)> {
         let url = format!("{}{}", self.cfg.api_url, path);
-        for attempt in 0..2 {
-            let token = self.token(attempt > 0)?;
+        let (mut renewed, mut fresh, mut busy) = (false, false, 0u32);
+        loop {
+            let token = self.token(std::mem::take(&mut fresh))?;
             let req = self.http.request(method, &url).set("Authorization", &format!("Bearer {token}")).set("Accept", "application/json");
             let r = match body {
                 Some(b) => req.send_json(b.clone()),
@@ -109,11 +134,20 @@ impl State {
             };
             match r {
                 Ok(resp) => return Ok(resp),
-                Err(ureq::Error::Status(401, _)) if attempt == 0 => continue,
+                Err(ureq::Error::Status(401, _)) if !renewed => {
+                    renewed = true;
+                    fresh = true;
+                    continue;
+                }
+                // The free plan takes one request at a time: wait and try again (about a minute in all).
+                Err(ureq::Error::Status(429, _)) if busy < 8 => {
+                    busy += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(500 * (1u64 << busy.min(4))));
+                    continue;
+                }
                 Err(e) => return Err(upstream_error(path, e)),
             }
         }
-        Err((502, "GigaChat не принял токен".into()))
     }
 }
 
@@ -407,6 +441,7 @@ struct Stream {
     id: String,
     model: String,
     role_sent: bool,
+    _turn: Option<Turn>,
 }
 
 impl Read for Stream {
@@ -481,13 +516,14 @@ fn models(st: &State) -> Reply {
     }
 }
 
-fn chat(st: &State, body: &str) -> Reply {
+fn chat(st: &Arc<State>, body: &str) -> Reply {
     let req: Value = match serde_json::from_str(body) {
         Ok(v) => v,
         Err(e) => return error_reply(400, &format!("Тело запроса — не JSON: {e}")),
     };
     let giga = to_giga(&req);
     let model = giga["model"].as_str().unwrap_or("GigaChat").to_string();
+    let turn = Turn::take(st);
     let resp = match st.call("POST", "/chat/completions", Some(&giga)) {
         Ok(r) => r,
         Err((code, msg)) => return error_reply(code, &msg),
@@ -501,6 +537,7 @@ fn chat(st: &State, body: &str) -> Reply {
             id: format!("chatcmpl-{}", random_hex(12)),
             model,
             role_sent: false,
+            _turn: Some(turn),
         };
         return tiny_http::Response::new(
             tiny_http::StatusCode(200),
@@ -516,12 +553,14 @@ fn chat(st: &State, body: &str) -> Reply {
     }
 }
 
-fn handle(st: &State, mut rq: tiny_http::Request) {
+fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
     let t = Instant::now();
     let method = rq.method().to_string();
     let path = rq.url().split('?').next().unwrap_or("").trim_end_matches('/').to_string();
-    let mut body = String::new();
-    let _ = rq.as_reader().read_to_string(&mut body);
+    // Read as bytes: a body that is not UTF-8 (a console in another code page) must not come out empty.
+    let mut raw = Vec::new();
+    let _ = rq.as_reader().read_to_end(&mut raw);
+    let body = String::from_utf8_lossy(&raw).into_owned();
     let reply = match (method.as_str(), path.as_str()) {
         ("GET", "/v1/models") | ("GET", "/models") => models(st),
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => chat(st, &body),
@@ -563,7 +602,7 @@ fn main() {
         auth_key,
         scope: env("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
         oauth_url: env("GIGACHAT_OAUTH_URL", "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"),
-        api_url: env("GIGACHAT_API_URL", "https://gigachat.devices.sberbank.ru/api/v1").trim_end_matches('/').to_string(),
+        api_url: env("GIGACHAT_API_URL", "https://api.giga.chat/v1").trim_end_matches('/').to_string(),
         port: env("GIGACHAT_PORT", "8790").parse().unwrap_or(8790),
     };
     let addr = format!("127.0.0.1:{}", cfg.port);
@@ -575,7 +614,7 @@ fn main() {
         }
     };
     eprintln!("gigachat-openai: http://{addr}/v1 (GigaChat, {}{ca_note})", cfg.scope);
-    let st = Arc::new(State { cfg, http, token: Mutex::new(None) });
+    let st = Arc::new(State { cfg, http, token: Mutex::new(None), busy: Mutex::new(false), turn: Condvar::new() });
     for rq in server.incoming_requests() {
         let st = st.clone();
         std::thread::spawn(move || handle(&st, rq));
@@ -681,6 +720,7 @@ mod tests {
             id: "x".into(),
             model: "m".into(),
             role_sent: false,
+            _turn: None,
         };
         let mut text = String::new();
         s.read_to_string(&mut text).unwrap();
