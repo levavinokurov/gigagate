@@ -18,10 +18,9 @@
 //   GIGACHAT_AUTH_KEY   the authorization key from the GigaChat personal page (Base64 of client_id:secret) — needed
 //   GIGACHAT_SCOPE      GIGACHAT_API_PERS (default, individuals), GIGACHAT_API_B2B or GIGACHAT_API_CORP
 //   GIGACHAT_PORT       the local port, 8790 by default (listens on 127.0.0.1 only)
-//   GIGACHAT_CA         a file with the root certificate GigaChat's certificate is signed by (the Russian Trusted
-//                       Root CA, PEM or DER); by default russian_trusted_root_ca.crt next to the program. It is
-//                       trusted for this program's connections only, besides the roots of Windows; the certificate
-//                       is still checked (without that root the connection fails, unless Windows has it installed)
+//   GIGACHAT_CA         another file with the root certificate GigaChat's certificate is signed by (PEM or DER);
+//                       by default the Russian Trusted Root CA built into the program. It is trusted for this
+//                       program's connections only, besides the roots of Windows; the certificate is still checked
 //   GIGACHAT_OAUTH_URL, GIGACHAT_API_URL   other addresses, if Sber moves them
 
 use serde_json::{json, Map, Value};
@@ -132,7 +131,7 @@ fn upstream_error(what: &str, e: ureq::Error) -> (u16, String) {
             let s = t.to_string();
             let low = s.to_lowercase();
             let hint = if low.contains("certificate") || low.contains("сертификат") || s.contains("-2146762487") || s.contains("0x800B0109") {
-                " — нет корневого сертификата Минцифры (Russian Trusted Root CA): положите russian_trusted_root_ca.crt рядом с программой (или укажите его в GIGACHAT_CA)"
+                " — нет корневого сертификата Минцифры (Russian Trusted Root CA): встроенный сертификат не подошёл, укажите другой в GIGACHAT_CA"
             } else {
                 ""
             };
@@ -540,21 +539,20 @@ fn main() {
         eprintln!("Нет ключа: задайте переменную окружения GIGACHAT_AUTH_KEY (ключ авторизации из личного кабинета GigaChat).");
         std::process::exit(2);
     }
-    // The Russian Trusted Root CA, added to the roots this program trusts (Windows' own stay; nothing is installed).
-    let ca_path = std::env::var("GIGACHAT_CA").ok().filter(|p| !p.trim().is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| {
-        std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("russian_trusted_root_ca.crt"))).unwrap_or_default()
-    });
+    // The Russian Trusted Root CA, added to the roots this program trusts (Windows' own stay; nothing is installed):
+    // built in (russian_trusted_root_ca.crt from Gosuslugi, SHA-256 D2:6D:2D:02…:CA:8E:CF:31, valid until 2032), or
+    // another file named by GIGACHAT_CA.
+    const BUILT_IN_CA: &[u8] = include_bytes!("../russian_trusted_root_ca.crt");
+    let (ca_bytes, ca_from) = match std::env::var("GIGACHAT_CA").ok().filter(|p| !p.trim().is_empty()) {
+        Some(p) => (std::fs::read(&p).unwrap_or_else(|e| panic!("Не удалось прочитать сертификат {p}: {e}")), p),
+        None => (BUILT_IN_CA.to_vec(), "встроенный".to_string()),
+    };
+    let ca = native_tls::Certificate::from_pem(&ca_bytes)
+        .or_else(|_| native_tls::Certificate::from_der(&ca_bytes))
+        .unwrap_or_else(|e| panic!("Сертификат {ca_from} не читается: {e}"));
     let mut tls = native_tls::TlsConnector::builder();
-    let mut ca_note = String::from(", без своего корневого сертификата");
-    if let Ok(bytes) = std::fs::read(&ca_path) {
-        match native_tls::Certificate::from_pem(&bytes).or_else(|_| native_tls::Certificate::from_der(&bytes)) {
-            Ok(c) => {
-                tls.add_root_certificate(c);
-                ca_note = format!(", корневой сертификат: {}", ca_path.display());
-            }
-            Err(e) => eprintln!("Не удалось прочитать сертификат {}: {e}", ca_path.display()),
-        }
-    }
+    tls.add_root_certificate(ca);
+    let ca_note = format!(", корневой сертификат Минцифры: {ca_from}");
     let tls = tls.build().expect("TLS");
     let http = ureq::AgentBuilder::new()
         .tls_connector(Arc::new(tls))
