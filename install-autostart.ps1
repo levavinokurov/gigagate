@@ -22,7 +22,7 @@ if ($Key2) {
 
 $path  = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $name  = 'gigachat-openai'
-$value = "powershell.exe -WindowStyle Hidden -Command `"Start-Process '$exe' -WorkingDirectory '$root' -WindowStyle Hidden`""
+$value = "powershell.exe -WindowStyle Hidden -Command `"Start-Process '$exe' -ArgumentList '--server' -WorkingDirectory '$root' -WindowStyle Hidden`""
 
 Set-ItemProperty -Path $path -Name $name -Value $value
 Write-Host "Autostart set: $exe"

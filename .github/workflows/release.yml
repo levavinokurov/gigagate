@@ -19,22 +19,19 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
 
-      - name: Build server and manager
-        run: |
-          cargo build --locked --release
-          cargo build --locked --release --bin gigachat-manager --features manager
+      - name: Build
+        run: cargo build --locked --release
 
       - name: Pack
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/release/gigachat-openai.exe dist/
-          Copy-Item target/release/gigachat-manager.exe dist/
-          Copy-Item "СТАРТ.bat" dist/
-          Copy-Item install-autostart.ps1 dist/
-          Copy-Item uninstall-autostart.ps1 dist/
-          Copy-Item README.md dist/
-          Compress-Archive -Path dist/* -DestinationPath "gigachat-openai-${{ github.ref_name }}-windows.zip"
+          New-Item -ItemType Directory -Force package | Out-Null
+          Copy-Item target/release/gigachat-openai.exe package/
+          Copy-Item "СТАРТ.bat" package/
+          Copy-Item install-autostart.ps1 package/
+          Copy-Item uninstall-autostart.ps1 package/
+          Copy-Item README.md package/
+          Compress-Archive -Path package/* -DestinationPath "gigachat-openai-${{ github.ref_name }}-windows.zip"
 
       - name: Upload release asset
         uses: softprops/action-gh-release@v2

@@ -1,5 +1,6 @@
 # build output
 target/
+package/
 
 # local run logs and the DNR AI journal (this file lived in the working tree and once held a live key)
 stdout.txt

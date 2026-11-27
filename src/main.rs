@@ -28,7 +28,9 @@
 //   GIGACHAT_OAUTH_URL, GIGACHAT_API_URL   other addresses, if Sber moves them
 //   GIGACHAT_OAUTH_URL_2, GIGACHAT_API_URL_2   other addresses for the second key
 
-use gigachat_openai::keystore;
+mod keystore;
+mod manager;
+
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -1137,32 +1139,65 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
 }
 
 fn main() {
-    // A tiny command-line interface: enough to print the version and the settings without starting the server.
-    if std::env::args().any(|a| a == "--version" || a == "-V") {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    manager::set_utf8_console();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("gigachat-openai {}", env!("CARGO_PKG_VERSION"));
         return;
     }
-    if std::env::args().any(|a| a == "--help" || a == "-h") {
-        println!(
-            concat!(
-                "gigachat-openai {}\n",
-                "A local OpenAI-compatible server in front of the GigaChat API.\n\n",
-                "Usage: gigachat-openai\n\n",
-                "Environment:\n",
-                "  GIGACHAT_AUTH_KEY     GigaChat authorization key (required)\n",
-                "  GIGACHAT_AUTH_KEY_2   second key, served on GIGACHAT_PORT_2\n",
-                "  GIGACHAT_PORT         first port, 8790 by default\n",
-                "  GIGACHAT_PORT_2       second port, 8791 by default\n",
-                "  GIGACHAT_SCOPE        GIGACHAT_API_PERS (default), GIGACHAT_API_B2B, GIGACHAT_API_CORP\n",
-                "  GIGACHAT_CONCURRENCY  requests to GigaChat at once, 1 by default\n",
-                "  GIGACHAT_DEBUG=1      log the request body sent to GigaChat\n",
-                "Keys are read from the DPAPI-encrypted store first; the variables are a fallback.\n",
-                "See README.md for the other settings.",
-            ),
-            env!("CARGO_PKG_VERSION")
-        );
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        print_help();
         return;
     }
+    if args.iter().any(|a| a == "--server") {
+        run_server();
+        return;
+    }
+    if manager::is_manager_mode(&args) {
+        if let Err(e) = manager::run(&args) {
+            eprintln!("{e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    eprintln!("Неизвестные аргументы. Запустите с --help.");
+    std::process::exit(2);
+}
+
+fn print_help() {
+    println!(
+        concat!(
+            "gigachat-openai {}\n",
+            "Локальный OpenAI-совместимый сервер перед GigaChat API и панель управления.\n\n",
+            "Запуск без аргументов открывает панель.\n\n",
+            "Использование:\n",
+            "  gigachat-openai              панель управления\n",
+            "  gigachat-openai --server     сервер без панели (для автозапуска)\n",
+            "  gigachat-openai --status     статус и выход\n",
+            "  gigachat-openai --start      запустить сервер и выйти\n",
+            "  gigachat-openai --stop       остановить сервер и выйти\n",
+            "  gigachat-openai --restart    перезапустить сервер и выйти\n",
+            "  gigachat-openai --migrate    перенести ключи в зашифрованное хранилище\n",
+            "  gigachat-openai --autostart-on   включить автозапуск и выйти\n",
+            "  gigachat-openai --autostart-off  выключить автозапуск и выйти\n",
+            "  gigachat-openai --version    версия\n",
+            "  gigachat-openai --help       эта справка\n\n",
+            "Настройки (переменные окружения):\n",
+            "  GIGACHAT_AUTH_KEY     ключ GigaChat (запасной вариант)\n",
+            "  GIGACHAT_AUTH_KEY_2   второй ключ, порт GIGACHAT_PORT_2\n",
+            "  GIGACHAT_PORT         8790 по умолчанию\n",
+            "  GIGACHAT_PORT_2       8791 по умолчанию\n",
+            "  GIGACHAT_SCOPE        GIGACHAT_API_PERS (по умолчанию), _B2B, _CORP\n",
+            "  GIGACHAT_CONCURRENCY  запросов к GigaChat одновременно, 1 по умолчанию\n",
+            "  GIGACHAT_DEBUG=1      печатать тело запроса в GigaChat\n\n",
+            "Ключи читаются из DPAPI-хранилища первыми; переменные — запасной вариант.\n",
+            "Подробности — в README.md.",
+        ),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn run_server() {
     // Keys come from the DPAPI-encrypted store. Plain environment variables are still accepted as a fallback
     // for the first run; the terminal panel moves them into the store and removes the plain-text copies.
     let stored = keystore::load();
@@ -1191,7 +1226,7 @@ fn main() {
     }
     if auth_key.is_empty() && auth_key_2.is_empty() {
         eprintln!(
-            "Нет ключа: задайте его в панели gigachat-manager или в переменных GIGACHAT_AUTH_KEY / GIGACHAT_AUTH_KEY_2."
+            "Нет ключа: задайте его в панели (gigachat-openai без аргументов) или в переменных GIGACHAT_AUTH_KEY / GIGACHAT_AUTH_KEY_2."
         );
         std::process::exit(2);
     }
@@ -1336,6 +1371,18 @@ fn main() {
     if started == 0 {
         eprintln!("Ни один порт не удалось занять — выйти.");
         std::process::exit(1);
+    }
+    // The panel finds the server through this PID file: killing every gigachat-openai.exe would kill the panel too,
+    // because the panel and the server are now the same program.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let root = manager::project_root(dir);
+            let pid = manager::pid_path(&root);
+            if let Some(d) = pid.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(pid, std::process::id().to_string());
+        }
     }
     loop {
         std::thread::park();

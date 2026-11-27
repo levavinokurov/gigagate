@@ -4,19 +4,19 @@ setlocal
 cd /d "%~dp0"
 title gigachat-openai — панель управления
 
-set "MGR=%~dp0gigachat-manager.exe"
-if not exist "%MGR%" set "MGR=target\release\gigachat-manager.exe"
-if not exist "%MGR%" set "MGR=target\debug\gigachat-manager.exe"
+set "EXE=%~dp0gigachat-openai.exe"
+if not exist "%EXE%" set "EXE=target\release\gigachat-openai.exe"
+if not exist "%EXE%" set "EXE=target\debug\gigachat-openai.exe"
 
-if exist "%MGR%" (
-    "%MGR%" %*
+if exist "%EXE%" (
+    "%EXE%" %*
     if errorlevel 1 pause
     exit /b 0
 )
 
-echo Панель не найдена: %MGR%
+echo Программа не найдена: %EXE%
 echo.
 echo Соберите её командой:
-echo     cargo build --release --bin gigachat-manager --features manager
+echo     cargo build --release
 echo.
 pause

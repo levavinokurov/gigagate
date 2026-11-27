@@ -1,11 +1,7 @@
-// gigachat-manager: a small terminal panel for the gigachat-openai server.
+// The terminal panel of gigachat-openai. It is built into the same executable: run it without arguments to open
+// the panel, or with --server to start the server in the background (autostart, and the panel itself).
 //
-// It is a separate program from the server: the server keeps running in the background (also under autostart),
-// while this panel starts/stops it, shows whether its ports answer, shows the log and lets you set the keys.
-// Everything is done with a menu (arrows + Enter); there is no command syntax to remember.
-//
-// Build:  cargo build --release --features manager
-// Run:    target\release\gigachat-manager.exe
+// Everything is done with a menu (arrows/WASD + Enter); there is no command syntax to remember.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -14,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
+use crate::keystore;
 use crossterm::cursor::{Hide, MoveTo, Show};
 use crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEvent, KeyEventKind,
@@ -22,18 +19,18 @@ use crossterm::event::{
 use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetForegroundColor};
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue};
-use gigachat_openai::keystore;
 
 const PORT_1: u16 = 8790;
 const PORT_2: u16 = 8791;
 
-const MENU: [&str; 9] = [
+const MENU: [&str; 10] = [
     "Запустить сервер",
     "Остановить сервер",
     "Перезапустить",
     "Проверить связь",
     "Показать лог",
     "Задать ключ",
+    "Автозапуск: включить/выключить",
     "Открыть папку проекта",
     "Открыть README",
     "Выход",
@@ -48,7 +45,7 @@ enum Screen {
 
 struct App {
     root: PathBuf,
-    server: Option<PathBuf>,
+    exe: PathBuf,
     log: PathBuf,
     screen: Screen,
     sel: usize,
@@ -56,6 +53,7 @@ struct App {
     key1: Option<String>,
     key2: Option<String>,
     store_loaded: bool,
+    autostart: bool,
     status1: bool,
     status2: bool,
 }
@@ -110,22 +108,30 @@ impl Line {
     }
 }
 
-fn main() -> io::Result<()> {
-    set_utf8_console();
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    if args.iter().any(|a| a == "--help" || a == "-h") {
-        print_help();
-        return Ok(());
-    }
-    let exe_dir = std::env::current_exe()?
-        .parent()
-        .unwrap_or(Path::new("."))
-        .to_path_buf();
+pub fn is_manager_mode(args: &[String]) -> bool {
+    args.is_empty()
+        || args.iter().any(|a| {
+            matches!(
+                a.as_str(),
+                "--manager"
+                    | "--status"
+                    | "--start"
+                    | "--stop"
+                    | "--restart"
+                    | "--migrate"
+                    | "--autostart-on"
+                    | "--autostart-off"
+            )
+        })
+}
+
+pub fn run(args: &[String]) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let exe_dir = exe.parent().unwrap_or(Path::new(".")).to_path_buf();
     let root = project_root(&exe_dir);
-    let server = find_server(&exe_dir);
     let log = root.join("target").join("server.log");
     if args.iter().any(|a| a == "--status") {
-        print_status(&root, &server, &log);
+        print_status(&root, &exe, &log);
         return Ok(());
     }
     if args.iter().any(|a| a == "--migrate") {
@@ -145,7 +151,28 @@ fn main() -> io::Result<()> {
         }
         return Ok(());
     }
-    let mut app = make_app(root, server, log);
+    if args
+        .iter()
+        .any(|a| a == "--autostart-on" || a == "--autostart-off")
+    {
+        let enable = args.iter().any(|a| a == "--autostart-on");
+        match set_autostart(enable, &exe) {
+            Ok(()) => println!(
+                "Автозапуск {}.",
+                if enable {
+                    "включён"
+                } else {
+                    "выключен"
+                }
+            ),
+            Err(e) => {
+                eprintln!("Автозапуск: {e}");
+                std::process::exit(1);
+            }
+        }
+        return Ok(());
+    }
+    let mut app = make_app(root, exe, log);
     let action = if args.iter().any(|a| a == "--start") {
         Some("start")
     } else if args.iter().any(|a| a == "--stop") {
@@ -164,14 +191,14 @@ fn main() -> io::Result<()> {
         println!("{message}");
         return Ok(());
     }
-    run(app)
+    run_tui(app)
 }
 
-fn make_app(root: PathBuf, server: Option<PathBuf>, log: PathBuf) -> App {
+fn make_app(root: PathBuf, exe: PathBuf, log: PathBuf) -> App {
     let (key1, key2, store_loaded, message) = load_keys();
     let mut app = App {
         root,
-        server,
+        exe,
         log,
         screen: Screen::Main,
         sel: 0,
@@ -179,6 +206,7 @@ fn make_app(root: PathBuf, server: Option<PathBuf>, log: PathBuf) -> App {
         key1,
         key2,
         store_loaded,
+        autostart: autostart_enabled(),
         status1: false,
         status2: false,
     };
@@ -186,11 +214,52 @@ fn make_app(root: PathBuf, server: Option<PathBuf>, log: PathBuf) -> App {
     app
 }
 
-fn print_help() {
-    println!(
-        "gigachat-manager {}\nПанель управления gigachat-openai.\n\nИспользование:\n  gigachat-manager            открыть панель\n  gigachat-manager --status   показать статус и выйти\n  gigachat-manager --start    запустить сервер и выйти\n  gigachat-manager --stop     остановить сервер и выйти\n  gigachat-manager --restart  перезапустить сервер и выйти\n  gigachat-manager --migrate  перенести ключи из переменных в зашифрованное хранилище\n  gigachat-manager --help     эта справка\n\nКлючи хранятся в зашифрованном виде (Windows DPAPI): %LOCALAPPDATA%\\gigachat-openai\\keys.dat.\nПеременные GIGACHAT_AUTH_KEY / GIGACHAT_AUTH_KEY_2 — только запасной вариант.",
-        env!("CARGO_PKG_VERSION")
-    );
+const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+const RUN_NAME: &str = "gigachat-openai";
+
+fn autostart_enabled() -> bool {
+    matches!(
+        hidden("reg").args(["query", RUN_KEY, "/v", RUN_NAME]).output(),
+        Ok(o) if o.status.success()
+    )
+}
+
+fn set_autostart(enabled: bool, exe: &Path) -> Result<(), String> {
+    if enabled {
+        let value = format!(
+            "powershell.exe -WindowStyle Hidden -Command \"Start-Process '{}' -ArgumentList '--server' -WindowStyle Hidden\"",
+            exe.display()
+        );
+        let out = hidden("reg")
+            .args([
+                "add",
+                RUN_KEY,
+                "/v",
+                RUN_NAME,
+                "/t",
+                "REG_SZ",
+                "/d",
+                value.as_str(),
+                "/f",
+            ])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() {
+            Ok(())
+        } else {
+            Err("reg add не сработал".to_string())
+        }
+    } else {
+        let out = hidden("reg")
+            .args(["delete", RUN_KEY, "/v", RUN_NAME, "/f"])
+            .output()
+            .map_err(|e| e.to_string())?;
+        if out.status.success() || !autostart_enabled() {
+            Ok(())
+        } else {
+            Err("reg delete не сработал".to_string())
+        }
+    }
 }
 
 /// Merges the encrypted store with the environment fallback, moves plain environment keys into the store and
@@ -239,7 +308,7 @@ fn delete_user_env(name: &str) -> bool {
     )
 }
 
-fn print_status(root: &Path, server: &Option<PathBuf>, log: &Path) {
+fn print_status(root: &Path, exe: &Path, log: &Path) {
     let stored = keystore::load();
     let key1 = stored
         .as_ref()
@@ -249,12 +318,9 @@ fn print_status(root: &Path, server: &Option<PathBuf>, log: &Path) {
         .as_ref()
         .and_then(|k| k.key2.clone())
         .or_else(|| env_key(keystore::KEY2));
-    println!("gigachat-manager {}", env!("CARGO_PKG_VERSION"));
+    println!("gigachat-openai {}", env!("CARGO_PKG_VERSION"));
     println!("Проект: {}", root.display());
-    match server {
-        Some(p) => println!("Сервер: {}", p.display()),
-        None => println!("Сервер: не найден (соберите `cargo build --release`)"),
-    }
+    println!("Программа: {}", exe.display());
     println!("Порт 8790: {}", dot(health(PORT_1)));
     println!("Порт 8791: {}", dot(health(PORT_2)));
     println!("Ключ 1 (GIGACHAT_AUTH_KEY): {}", key_state(&key1));
@@ -267,6 +333,14 @@ fn print_status(root: &Path, server: &Option<PathBuf>, log: &Path) {
             "не создано — ключи из переменных окружения"
         }
     );
+    println!(
+        "Автозапуск: {}",
+        if autostart_enabled() {
+            "включён"
+        } else {
+            "выключен"
+        }
+    );
     println!("Лог: {}", log.display());
 }
 
@@ -274,8 +348,8 @@ fn env_key(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// The project directory when the manager sits in target\release or target\debug.
-fn project_root(exe_dir: &Path) -> PathBuf {
+/// The project directory when the program sits in target\release or target\debug.
+pub(crate) fn project_root(exe_dir: &Path) -> PathBuf {
     let profile = exe_dir.file_name().and_then(|n| n.to_str());
     if matches!(profile, Some("release") | Some("debug")) {
         if let Some(target) = exe_dir.parent() {
@@ -289,14 +363,9 @@ fn project_root(exe_dir: &Path) -> PathBuf {
     exe_dir.to_path_buf()
 }
 
-fn find_server(exe_dir: &Path) -> Option<PathBuf> {
-    let name = "gigachat-openai.exe";
-    let mut candidates = vec![exe_dir.join(name)];
-    if let Some(parent) = exe_dir.parent() {
-        candidates.push(parent.join("release").join(name));
-        candidates.push(parent.join("debug").join(name));
-    }
-    candidates.into_iter().find(|p| p.exists())
+/// The file where the server writes its PID, so the panel can stop exactly that process.
+pub(crate) fn pid_path(root: &Path) -> PathBuf {
+    root.join("target").join("server.pid")
 }
 
 /// A console window must not flash for helper processes (or for the server itself).
@@ -312,7 +381,7 @@ fn hidden<P: AsRef<std::ffi::OsStr>>(program: P) -> Command {
 }
 
 #[cfg(windows)]
-fn set_utf8_console() {
+pub(crate) fn set_utf8_console() {
     extern "system" {
         fn SetConsoleOutputCP(cp: u32) -> i32;
         fn SetConsoleCP(cp: u32) -> i32;
@@ -325,7 +394,7 @@ fn set_utf8_console() {
 }
 
 #[cfg(not(windows))]
-fn set_utf8_console() {}
+pub(crate) fn set_utf8_console() {}
 
 impl App {
     fn refresh(&mut self) {
@@ -343,10 +412,6 @@ impl App {
         if self.status1 || self.status2 {
             return "Сервер уже запущен.".to_string();
         }
-        let Some(server) = self.server.clone() else {
-            return "Сервер не найден: соберите `cargo build --release --features manager`."
-                .to_string();
-        };
         if self.key1.is_none() && self.key2.is_none() {
             return "Нет ключей: сначала «Задать ключ».".to_string();
         }
@@ -366,8 +431,9 @@ impl App {
             Ok(f) => f,
             Err(e) => return format!("Лог: {e}"),
         };
-        let mut cmd = hidden(&server);
-        cmd.current_dir(&self.root)
+        let mut cmd = hidden(&self.exe);
+        cmd.arg("--server")
+            .current_dir(&self.root)
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err));
         if let Some(k) = &self.key1 {
@@ -377,7 +443,7 @@ impl App {
             cmd.env("GIGACHAT_AUTH_KEY_2", k);
         }
         if let Err(e) = cmd.spawn() {
-            return format!("Не удалось запустить {}: {e}", server.display());
+            return format!("Не удалось запустить {}: {e}", self.exe.display());
         }
         for _ in 0..40 {
             std::thread::sleep(Duration::from_millis(100));
@@ -394,8 +460,19 @@ impl App {
     }
 
     fn stop(&mut self) -> String {
+        self.refresh();
+        if !self.status1 && !self.status2 {
+            let _ = fs::remove_file(pid_path(&self.root));
+            return "Сервер уже остановлен.".to_string();
+        }
+        let Some(pid) = self.read_pid() else {
+            return "Не удалось найти PID сервера (нет target\\server.pid).".to_string();
+        };
+        let pid_s = pid.to_string();
         let killed = matches!(
-            hidden("taskkill").args(["/IM", "gigachat-openai.exe", "/F"]).output(),
+            hidden("taskkill")
+                .args(["/PID", pid_s.as_str(), "/F"])
+                .output(),
             Ok(o) if o.status.success()
         );
         for _ in 0..20 {
@@ -405,11 +482,22 @@ impl App {
                 break;
             }
         }
-        if killed || (!self.status1 && !self.status2) {
+        if !self.status1 && !self.status2 {
+            let _ = fs::remove_file(pid_path(&self.root));
             "Сервер остановлен.".to_string()
+        } else if killed {
+            "Сервер остановлен, но порты ещё отвечают.".to_string()
         } else {
-            "Не удалось остановить сервер: проверьте процесс gigachat-openai.exe.".to_string()
+            format!("Не удалось остановить сервер (PID {pid}).")
         }
+    }
+
+    fn read_pid(&self) -> Option<u32> {
+        std::fs::read_to_string(pid_path(&self.root))
+            .ok()?
+            .trim()
+            .parse()
+            .ok()
     }
 
     fn restart(&mut self) -> String {
@@ -451,14 +539,28 @@ impl App {
                 self.message.clear();
             }
             6 => {
+                let enable = !self.autostart;
+                match set_autostart(enable, &self.exe) {
+                    Ok(()) => {
+                        self.autostart = autostart_enabled();
+                        self.message = if self.autostart {
+                            "Автозапуск включён.".to_string()
+                        } else {
+                            "Автозапуск выключен.".to_string()
+                        };
+                    }
+                    Err(e) => self.message = format!("Автозапуск: {e}"),
+                }
+            }
+            7 => {
                 open_path(&self.root);
                 self.message = "Открываю папку проекта.".to_string();
             }
-            7 => {
+            8 => {
                 open_path(&self.root.join("README.md"));
                 self.message = "Открываю README.".to_string();
             }
-            8 => return true,
+            9 => return true,
             _ => {}
         }
         false
@@ -555,7 +657,7 @@ fn open_path(path: &Path) {
     }
 }
 
-fn run(mut app: App) -> io::Result<()> {
+fn run_tui(mut app: App) -> io::Result<()> {
     let mut out = io::stdout();
     terminal::enable_raw_mode()?;
     execute!(out, EnterAlternateScreen, Hide, EnableBracketedPaste)?;
@@ -597,30 +699,45 @@ fn handle_key(app: &mut App, k: KeyEvent) -> bool {
     }
     let screen = app.screen.clone();
     match screen {
-        Screen::Main => match k.code {
-            // Only `q` quits: a stray Esc (for example, the first byte of an arrow-key sequence) must not close
-            // the panel by accident.
-            KeyCode::Char('q') => return true,
-            KeyCode::Up | KeyCode::Char('k') => app.sel = app.sel.saturating_sub(1),
-            KeyCode::Down | KeyCode::Char('j') => app.sel = (app.sel + 1).min(MENU.len() - 1),
-            KeyCode::Char('r') => {
-                app.refresh();
-                app.message = app.test();
+        Screen::Main => {
+            let key = match k.code {
+                KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+                other => other,
+            };
+            match key {
+                // Only `q` quits: a stray Esc (for example, the first byte of an arrow-key sequence) must not
+                // close the panel by accident.
+                KeyCode::Char('q') => return true,
+                KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('k') => {
+                    app.sel = app.sel.saturating_sub(1)
+                }
+                KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('j') => {
+                    app.sel = (app.sel + 1).min(MENU.len() - 1)
+                }
+                KeyCode::Char('r') => {
+                    app.refresh();
+                    app.message = app.test();
+                }
+                KeyCode::Enter | KeyCode::Char('d') => return app.act(),
+                KeyCode::Char('a') | KeyCode::Esc => {}
+                _ => {}
             }
-            KeyCode::Enter => return app.act(),
-            _ => {}
-        },
+        }
         Screen::Log { scroll } => {
             let page = terminal::size()
                 .map(|(_, h)| (h as usize).saturating_sub(4))
                 .unwrap_or(20);
             let max = app.log_len().saturating_sub(page);
             let mut sc = scroll.min(max);
-            match k.code {
-                KeyCode::Up | KeyCode::Char('k') => sc = sc.saturating_sub(1),
-                KeyCode::Down | KeyCode::Char('j') => sc = (sc + 1).min(max),
-                KeyCode::PageUp => sc = sc.saturating_sub(page),
-                KeyCode::PageDown => sc = (sc + page).min(max),
+            let key = match k.code {
+                KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+                other => other,
+            };
+            match key {
+                KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('k') => sc = sc.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('j') => sc = (sc + 1).min(max),
+                KeyCode::PageUp | KeyCode::Char('a') => sc = sc.saturating_sub(page),
+                KeyCode::PageDown | KeyCode::Char('d') => sc = (sc + page).min(max),
                 KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {
                     app.screen = Screen::Main;
                     return false;
@@ -740,12 +857,22 @@ fn main_lines(app: &App, w: u16) -> Vec<Line> {
             "не создано — ключи из переменных окружения"
         }
     )));
-    if app.server.is_none() {
-        v.push(Line::colored(
-            " Сервер не найден: соберите `cargo build --release --features manager`.",
-            Color::Red,
-        ));
-    } else if app.key1.is_none() && app.key2.is_none() {
+    v.push(Line::colored(
+        format!(
+            " Автозапуск: {}",
+            if app.autostart {
+                "включён"
+            } else {
+                "выключен"
+            }
+        ),
+        if app.autostart {
+            Color::Green
+        } else {
+            Color::DarkGrey
+        },
+    ));
+    if app.key1.is_none() && app.key2.is_none() {
         v.push(Line::colored(
             " Ключи не заданы — сервер не запустится.",
             Color::Yellow,
@@ -767,7 +894,7 @@ fn main_lines(app: &App, w: u16) -> Vec<Line> {
         v.push(Line::colored(format!(" {}", app.message), Color::Yellow));
     }
     v.push(Line::dim(
-        " ↑/↓ — выбор   Enter — выполнить   r — обновить   q — выход",
+        " W/S или ↑/↓ — выбор   D или Enter — выполнить   A или Esc — назад   q — выход",
     ));
     v
 }
@@ -785,7 +912,7 @@ fn log_lines(app: &App, w: u16, h: u16, scroll: usize) -> Vec<Line> {
     }
     v.push(Line::plain(sep(w)));
     v.push(Line::dim(format!(
-        " {} строк · ↑/↓/PgUp/PgDn — прокрутка · Esc — назад",
+        " {} строк · W/S или ↑/↓ — прокрутка · A/D или PgUp/PgDn — страница · Esc — назад",
         all.len()
     )));
     v
