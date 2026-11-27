@@ -701,7 +701,7 @@ fn handle_key(app: &mut App, k: KeyEvent) -> bool {
     match screen {
         Screen::Main => {
             let key = match k.code {
-                KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+                KeyCode::Char(c) => KeyCode::Char(canonical(c)),
                 other => other,
             };
             match key {
@@ -730,7 +730,7 @@ fn handle_key(app: &mut App, k: KeyEvent) -> bool {
             let max = app.log_len().saturating_sub(page);
             let mut sc = scroll.min(max);
             let key = match k.code {
-                KeyCode::Char(c) => KeyCode::Char(c.to_ascii_lowercase()),
+                KeyCode::Char(c) => KeyCode::Char(canonical(c)),
                 other => other,
             };
             match key {
@@ -966,5 +966,39 @@ fn fit(s: &str, w: u16) -> String {
         s.to_string()
     } else {
         s.chars().take(max).collect()
+    }
+}
+
+/// Maps the physical WASD keys to the same control letters in the Russian layout: W→ц, A→ф, S→ы, D→в
+/// (also Q→й and R→к). Without this, WASD does nothing when the keyboard is switched to Russian.
+fn canonical(c: char) -> char {
+    let lower = c.to_lowercase().next().unwrap_or(c);
+    match lower {
+        'ц' => 'w',
+        'ф' => 'a',
+        'ы' => 's',
+        'в' => 'd',
+        'й' => 'q',
+        'к' => 'r',
+        'о' => 'j',
+        'л' => 'k',
+        other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::canonical;
+
+    #[test]
+    fn wasd_works_in_both_layouts() {
+        for (latin, cyr) in [('w', 'ц'), ('a', 'ф'), ('s', 'ы'), ('d', 'в')] {
+            assert_eq!(canonical(latin), latin);
+            assert_eq!(canonical(cyr), latin);
+            assert_eq!(canonical(cyr.to_uppercase().next().unwrap()), latin);
+        }
+        assert_eq!(canonical('й'), 'q');
+        assert_eq!(canonical('к'), 'r');
+        assert_eq!(canonical('x'), 'x');
     }
 }
