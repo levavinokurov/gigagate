@@ -1,1 +1,10 @@
+# build output
 target/
+
+# local run logs and the DNR AI journal (this file lived in the working tree and once held a live key)
+stdout.txt
+*.log
+.dnr/
+
+# personal launch script (machine-specific path; contains no key)
+run-g4.ps1

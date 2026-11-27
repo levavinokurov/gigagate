@@ -1,0 +1,12 @@
+[package]
+name = "chunked_transfer"
+version = "1.5.0"
+edition = "2018"
+authors = ["Corey Farwell <coreyf@rwell.org>"]
+description = "Encoder and decoder for HTTP chunked transfer coding (RFC 7230 § 4.1)"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/frewsxcv/rust-chunked-transfer"
+
+# Local fork (vendor) of chunked_transfer 1.5.0. The only change: `Encoder::new` flushes after each write, so
+# small pieces (Server-Sent Events of a streamed answer) are sent at once instead of being collected into an
+# 8 KiB chunk. tiny_http always builds its chunked writer with `Encoder::new`, and gives no way to set this.

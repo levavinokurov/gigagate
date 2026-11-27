@@ -11,6 +11,11 @@ native-tls = "0.2"
 serde_json = "1"
 getrandom = "0.2"
 
+# tiny_http collects a streamed answer into 8 KiB chunks (see vendor/chunked_transfer), which makes the answer
+# arrive in bursts. The local fork flushes after each write, so pieces go out at once.
+[patch.crates-io]
+chunked_transfer = { path = "vendor/chunked_transfer" }
+
 [profile.release]
 opt-level = 3
 lto = true
