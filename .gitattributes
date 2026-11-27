@@ -1,0 +1,15 @@
+# Normalise line endings so the same files work on Windows and in CI.
+* text=auto
+
+*.rs text eol=lf
+*.toml text eol=lf
+*.md text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+
+# cmd.exe is happiest with CRLF batch files; PowerShell scripts too.
+*.bat text eol=crlf
+*.ps1 text eol=crlf
+
+*.exe binary
+*.crt text eol=lf

@@ -5,7 +5,10 @@
 param([string]$Key2 = '')
 
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
-$exe  = Join-Path $root 'target\release\gigachat-openai.exe'
+$exe  = Join-Path $root 'gigachat-openai.exe'
+if (-not (Test-Path $exe)) {
+    $exe = Join-Path $root 'target\release\gigachat-openai.exe'
+}
 
 if (-not (Test-Path $exe)) {
     Write-Error "Not found: $exe. Build first: cargo build --release"

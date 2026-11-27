@@ -8,3 +8,7 @@ stdout.txt
 
 # personal launch script (machine-specific path; contains no key)
 run-g4.ps1
+
+# key stores and their temporary files must never be committed
+keys.dat
+*.dat.tmp

@@ -28,6 +28,7 @@
 //   GIGACHAT_OAUTH_URL, GIGACHAT_API_URL   other addresses, if Sber moves them
 //   GIGACHAT_OAUTH_URL_2, GIGACHAT_API_URL_2   other addresses for the second key
 
+use gigachat_openai::keystore;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
@@ -1155,17 +1156,42 @@ fn main() {
                 "  GIGACHAT_SCOPE        GIGACHAT_API_PERS (default), GIGACHAT_API_B2B, GIGACHAT_API_CORP\n",
                 "  GIGACHAT_CONCURRENCY  requests to GigaChat at once, 1 by default\n",
                 "  GIGACHAT_DEBUG=1      log the request body sent to GigaChat\n",
+                "Keys are read from the DPAPI-encrypted store first; the variables are a fallback.\n",
                 "See README.md for the other settings.",
             ),
             env!("CARGO_PKG_VERSION")
         );
         return;
     }
-    let auth_key = env("GIGACHAT_AUTH_KEY", "");
-    let auth_key_2 = env("GIGACHAT_AUTH_KEY_2", "");
+    // Keys come from the DPAPI-encrypted store. Plain environment variables are still accepted as a fallback
+    // for the first run; the terminal panel moves them into the store and removes the plain-text copies.
+    let stored = keystore::load();
+    let env1 = env(keystore::KEY1, "");
+    let env2 = env(keystore::KEY2, "");
+    let auth_key = stored
+        .as_ref()
+        .and_then(|k| k.key1.clone())
+        .unwrap_or_else(|| env1.clone());
+    let auth_key_2 = stored
+        .as_ref()
+        .and_then(|k| k.key2.clone())
+        .unwrap_or_else(|| env2.clone());
+    if stored.is_none() && (!env1.is_empty() || !env2.is_empty()) {
+        // A first start after the update: keep the keys, but no longer in plain sight.
+        let keys = keystore::Keys {
+            key1: (!env1.is_empty()).then(|| env1.clone()),
+            key2: (!env2.is_empty()).then(|| env2.clone()),
+        };
+        if keystore::save(&keys).is_ok() {
+            eprintln!("Ключи перенесены в зашифрованное хранилище (DPAPI).");
+        }
+    }
+    if stored.is_some() {
+        eprintln!("Ключи: зашифрованное хранилище (DPAPI).");
+    }
     if auth_key.is_empty() && auth_key_2.is_empty() {
         eprintln!(
-            "Нет ключа: задайте GIGACHAT_AUTH_KEY (и/или GIGACHAT_AUTH_KEY_2 для GigaChat 4)."
+            "Нет ключа: задайте его в панели gigachat-manager или в переменных GIGACHAT_AUTH_KEY / GIGACHAT_AUTH_KEY_2."
         );
         std::process::exit(2);
     }
