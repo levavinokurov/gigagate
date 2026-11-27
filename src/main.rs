@@ -87,11 +87,17 @@ impl Drop for Turn {
 }
 
 fn env(name: &str, default: &str) -> String {
-    std::env::var(name).ok().filter(|v| !v.trim().is_empty()).unwrap_or_else(|| default.to_string())
+    std::env::var(name)
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| default.to_string())
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 /// The first `max_chars` characters of `s`. Unlike slicing by bytes, it never splits a UTF-8 character
@@ -116,7 +122,14 @@ fn uuid4() -> String {
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
-    format!("{}-{}-{}-{}-{}", &h[0..8], &h[8..12], &h[12..16], &h[16..20], &h[20..32])
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
 }
 
 /// Check if a key looks like a direct Bearer token (starts with aisk_).
@@ -158,10 +171,18 @@ impl State {
             .set("Accept", "application/json")
             .send_form(&[("scope", &self.cfg.scope)]);
         let v: Value = match r {
-            Ok(resp) => resp.into_json().map_err(|e| (502, format!("GigaChat: непонятный ответ на запрос токена: {e}")))?,
+            Ok(resp) => resp.into_json().map_err(|e| {
+                (
+                    502,
+                    format!("GigaChat: непонятный ответ на запрос токена: {e}"),
+                )
+            })?,
             Err(e) => return Err(upstream_error("токен", e)),
         };
-        let t = v["access_token"].as_str().ok_or((502, "GigaChat не выдал токен".to_string()))?.to_string();
+        let t = v["access_token"]
+            .as_str()
+            .ok_or((502, "GigaChat не выдал токен".to_string()))?
+            .to_string();
         // expires_at is in ms; a token lives 30 minutes.
         let until = v["expires_at"].as_u64().unwrap_or(now_ms() + 29 * 60_000);
         *self.token.lock().unwrap() = Some((t.clone(), until));
@@ -169,12 +190,21 @@ impl State {
     }
 
     /// A request to the GigaChat API with the token; a refused token is renewed once.
-    fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<ureq::Response, (u16, String)> {
+    fn call(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<ureq::Response, (u16, String)> {
         let url = format!("{}{}", self.cfg.api_url, path);
         let (mut renewed, mut fresh, mut busy) = (false, false, 0u32);
         loop {
             let token = self.token(std::mem::take(&mut fresh))?;
-            let req = self.http.request(method, &url).set("Authorization", &format!("Bearer {token}")).set("Accept", "application/json");
+            let req = self
+                .http
+                .request(method, &url)
+                .set("Authorization", &format!("Bearer {token}"))
+                .set("Accept", "application/json");
             let r = match body {
                 Some(b) => req.send_json(b.clone()),
                 None => req.call(),
@@ -189,7 +219,9 @@ impl State {
                 // The free plan takes one request at a time: wait and try again (about a minute in all).
                 Err(ureq::Error::Status(429, _)) if busy < 8 => {
                     busy += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(500 * (1u64 << busy.min(4))));
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        500 * (1u64 << busy.min(4)),
+                    ));
                     continue;
                 }
                 Err(e) => return Err(upstream_error(path, e)),
@@ -203,17 +235,37 @@ impl State {
             return Ok(id.clone());
         }
         let (mime, data) = if let Some(rest) = url.strip_prefix("data:") {
-            let (meta, b64) = rest.split_once(',').ok_or((400, "Плохой data URL картинки".to_string()))?;
+            let (meta, b64) = rest
+                .split_once(',')
+                .ok_or((400, "Плохой data URL картинки".to_string()))?;
             if !meta.ends_with(";base64") {
                 return Err((400, "Картинка в data URL должна быть base64".to_string()));
             }
-            let mime = meta.split(';').next().filter(|m| m.starts_with("image/")).unwrap_or("image/png").to_string();
-            (mime, base64_decode(b64).ok_or((400, "base64 картинки не читается".to_string()))?)
+            let mime = meta
+                .split(';')
+                .next()
+                .filter(|m| m.starts_with("image/"))
+                .unwrap_or("image/png")
+                .to_string();
+            (
+                mime,
+                base64_decode(b64).ok_or((400, "base64 картинки не читается".to_string()))?,
+            )
         } else if url.starts_with("http://") || url.starts_with("https://") {
-            let resp = self.http.get(url).call().map_err(|e| upstream_error("картинка", e))?;
+            let resp = self
+                .http
+                .get(url)
+                .call()
+                .map_err(|e| upstream_error("картинка", e))?;
             let mime = resp
                 .header("Content-Type")
-                .map(|h| h.split(';').next().unwrap_or("image/png").trim().to_string())
+                .map(|h| {
+                    h.split(';')
+                        .next()
+                        .unwrap_or("image/png")
+                        .trim()
+                        .to_string()
+                })
                 .filter(|m| m.starts_with("image/"))
                 .unwrap_or_else(|| "image/png".to_string());
             let mut data = Vec::new();
@@ -223,7 +275,10 @@ impl State {
                 .map_err(|e| (502, format!("Картинка не скачалась: {e}")))?;
             (mime, data)
         } else {
-            return Err((400, format!("Картинка не поддерживается (нужен data: или http(s)): {url}")));
+            return Err((
+                400,
+                format!("Картинка не поддерживается (нужен data: или http(s)): {url}"),
+            ));
         };
         let id = self.upload_file(&mime, &data)?;
         {
@@ -266,14 +321,23 @@ impl State {
                 .post(&url)
                 .set("Authorization", &format!("Bearer {token}"))
                 .set("Accept", "application/json")
-                .set("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+                .set(
+                    "Content-Type",
+                    &format!("multipart/form-data; boundary={boundary}"),
+                )
                 .send_bytes(&body);
             match r {
                 Ok(resp) => {
-                    let v: Value = resp
-                        .into_json()
-                        .map_err(|e| (502, format!("GigaChat: непонятный ответ на загрузку файла: {e}")))?;
-                    return v["id"].as_str().map(String::from).ok_or((502, "GigaChat не вернул id файла".to_string()));
+                    let v: Value = resp.into_json().map_err(|e| {
+                        (
+                            502,
+                            format!("GigaChat: непонятный ответ на загрузку файла: {e}"),
+                        )
+                    })?;
+                    return v["id"]
+                        .as_str()
+                        .map(String::from)
+                        .ok_or((502, "GigaChat не вернул id файла".to_string()));
                 }
                 Err(ureq::Error::Status(401, _)) if !renewed => {
                     renewed = true;
@@ -282,7 +346,9 @@ impl State {
                 // The plan may be busy with another request: wait and try again, same as chat requests do.
                 Err(ureq::Error::Status(429, _)) if busy < 8 => {
                     busy += 1;
-                    std::thread::sleep(std::time::Duration::from_millis(500 * (1u64 << busy.min(4))));
+                    std::thread::sleep(std::time::Duration::from_millis(
+                        500 * (1u64 << busy.min(4)),
+                    ));
                 }
                 Err(e) => return Err(upstream_error("загрузка файла", e)),
             }
@@ -296,14 +362,23 @@ fn upstream_error(what: &str, e: ureq::Error) -> (u16, String) {
             let text = resp.into_string().unwrap_or_default();
             let msg = serde_json::from_str::<Value>(&text)
                 .ok()
-                .and_then(|v| v["message"].as_str().or(v["error"]["message"].as_str()).map(String::from))
+                .and_then(|v| {
+                    v["message"]
+                        .as_str()
+                        .or(v["error"]["message"].as_str())
+                        .map(String::from)
+                })
                 .unwrap_or(text);
             (code, format!("GigaChat ({what}): {msg}"))
         }
         ureq::Error::Transport(t) => {
             let s = t.to_string();
             let low = s.to_lowercase();
-            let hint = if low.contains("certificate") || low.contains("сертификат") || s.contains("-2146762487") || s.contains("0x800B0109") {
+            let hint = if low.contains("certificate")
+                || low.contains("сертификат")
+                || s.contains("-2146762487")
+                || s.contains("0x800B0109")
+            {
                 " — нет корневого сертификата Минцифры (Russian Trusted Root CA): встроенный сертификат не подошёл, укажите другой в GIGACHAT_CA"
             } else {
                 ""
@@ -322,7 +397,9 @@ fn text_of(content: &Value) -> String {
         Value::Array(parts) => parts
             .iter()
             .filter_map(|p| match p.get("type").and_then(Value::as_str) {
-                Some("text") | Some("input_text") => p.get("text").and_then(Value::as_str).map(String::from),
+                Some("text") | Some("input_text") => {
+                    p.get("text").and_then(Value::as_str).map(String::from)
+                }
                 _ => None,
             })
             .collect::<Vec<_>>()
@@ -340,9 +417,11 @@ fn image_urls(content: &Value) -> Vec<String> {
     parts
         .iter()
         .filter_map(|p| match p.get("type").and_then(Value::as_str) {
-            Some("image_url") => p
-                .get("image_url")
-                .and_then(|u| u.as_str().map(String::from).or_else(|| u.get("url").and_then(Value::as_str).map(String::from))),
+            Some("image_url") => p.get("image_url").and_then(|u| {
+                u.as_str()
+                    .map(String::from)
+                    .or_else(|| u.get("url").and_then(Value::as_str).map(String::from))
+            }),
             Some("input_image") => p.get("image_url").and_then(Value::as_str).map(String::from),
             _ => None,
         })
@@ -431,8 +510,16 @@ fn to_openai(req: &Value) -> Value {
         .collect();
     let mut body = json!({ "model": req["model"].as_str().unwrap_or("GigaChat"), "messages": out });
     for k in [
-        "tools", "tool_choice", "top_p", "repetition_penalty", "presence_penalty", "frequency_penalty",
-        "stop", "response_format", "stream_options", "seed",
+        "tools",
+        "tool_choice",
+        "top_p",
+        "repetition_penalty",
+        "presence_penalty",
+        "frequency_penalty",
+        "stop",
+        "response_format",
+        "stream_options",
+        "seed",
     ] {
         if !req[k].is_null() {
             body[k] = req[k].clone();
@@ -441,7 +528,10 @@ fn to_openai(req: &Value) -> Value {
     if let Some(t) = req["temperature"].as_f64() {
         body["temperature"] = json!(if t <= 0.0 { 0.01 } else { t.min(2.0) });
     }
-    if let Some(n) = req["max_completion_tokens"].as_u64().or(req["max_tokens"].as_u64()) {
+    if let Some(n) = req["max_completion_tokens"]
+        .as_u64()
+        .or(req["max_tokens"].as_u64())
+    {
         body["max_tokens"] = json!(n);
     }
     if req["stream"] == true {
@@ -493,14 +583,24 @@ fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
                         a["functions_state_id"] = json!(s);
                     }
                     out.push(a);
-                    if let Some(j) = (i + 1..msgs.len()).find(|&j| !used[j] && msgs[j]["role"] == "tool" && msgs[j]["tool_call_id"].as_str() == Some(id)) {
+                    if let Some(j) = (i + 1..msgs.len()).find(|&j| {
+                        !used[j]
+                            && msgs[j]["role"] == "tool"
+                            && msgs[j]["tool_call_id"].as_str() == Some(id)
+                    }) {
                         used[j] = true;
                         out.push(json!({ "role": "function", "name": c["function"]["name"], "content": result_json(&msgs[j]["content"]) }));
                     }
                 }
             }
             "tool" | "function" => {
-                let name = m["name"].as_str().map(String::from).or_else(|| m["tool_call_id"].as_str().and_then(|id| names.get(id)).and_then(Value::as_str).map(String::from));
+                let name = m["name"].as_str().map(String::from).or_else(|| {
+                    m["tool_call_id"]
+                        .as_str()
+                        .and_then(|id| names.get(id))
+                        .and_then(Value::as_str)
+                        .map(String::from)
+                });
                 out.push(json!({ "role": "function", "name": name.unwrap_or_default(), "content": result_json(&m["content"]) }));
             }
             _ => {
@@ -522,7 +622,10 @@ fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
     }
     // GigaChat takes the system prompt as the first message.
     if !system.is_empty() {
-        out.insert(0, json!({ "role": "system", "content": system.join("\n\n") }));
+        out.insert(
+            0,
+            json!({ "role": "system", "content": system.join("\n\n") }),
+        );
     }
 
     let mut body = json!({ "model": req["model"].as_str().unwrap_or("GigaChat"), "messages": out });
@@ -544,7 +647,9 @@ fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
     if !functions.is_empty() && choice != "none" {
         body["functions"] = Value::Array(functions);
         body["function_call"] = match choice {
-            Value::Object(o) => json!({ "name": o.get("function").and_then(|f| f.get("name")).cloned().unwrap_or(Value::Null) }),
+            Value::Object(o) => {
+                json!({ "name": o.get("function").and_then(|f| f.get("name")).cloned().unwrap_or(Value::Null) })
+            }
             _ => json!("auto"),
         };
     }
@@ -555,7 +660,10 @@ fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
     if let Some(p) = req["top_p"].as_f64() {
         body["top_p"] = json!(p);
     }
-    if let Some(n) = req["max_completion_tokens"].as_u64().or(req["max_tokens"].as_u64()) {
+    if let Some(n) = req["max_completion_tokens"]
+        .as_u64()
+        .or(req["max_tokens"].as_u64())
+    {
         body["max_tokens"] = json!(n);
     }
     if let Some(r) = req["repetition_penalty"].as_f64() {
@@ -602,8 +710,13 @@ fn tool_call(m: &Value) -> Option<Value> {
         Value::Null => "{}".to_string(),
         v => v.to_string(),
     };
-    let id = m["functions_state_id"].as_str().map(|s| format!("call_{s}")).unwrap_or_else(|| format!("call_{}", random_hex(12)));
-    Some(json!({ "id": id, "type": "function", "function": { "name": fc["name"], "arguments": args } }))
+    let id = m["functions_state_id"]
+        .as_str()
+        .map(|s| format!("call_{s}"))
+        .unwrap_or_else(|| format!("call_{}", random_hex(12)));
+    Some(
+        json!({ "id": id, "type": "function", "function": { "name": fc["name"], "arguments": args } }),
+    )
 }
 
 fn from_giga(v: &Value, model: &str) -> Value {
@@ -806,20 +919,25 @@ impl Read for Stream {
                 continue;
             }
             let line = line.trim_end();
-            let Some(data) = line.strip_prefix("data:") else { continue };
+            let Some(data) = line.strip_prefix("data:") else {
+                continue;
+            };
             let data = data.trim();
             if data == "[DONE]" {
                 self.done = true;
                 self.out.extend_from_slice(b"data: [DONE]\n\n");
                 continue;
             }
-            let Ok(v) = serde_json::from_str::<Value>(data) else { continue };
+            let Ok(v) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
             let c = if self.openai {
                 chunk_from_openai(&v, &self.id, &self.model, &mut self.role_sent)
             } else {
                 chunk_from_giga(&v, &self.id, &self.model, &mut self.role_sent)
             };
-            self.out.extend_from_slice(format!("data: {c}\n\n").as_bytes());
+            self.out
+                .extend_from_slice(format!("data: {c}\n\n").as_bytes());
         }
         let n = (self.out.len() - self.at).min(buf.len());
         buf[..n].copy_from_slice(&self.out[self.at..self.at + n]);
@@ -849,7 +967,10 @@ fn json_reply(status: u16, v: &Value) -> Reply {
 }
 
 fn error_reply(status: u16, message: &str) -> Reply {
-    json_reply(status, &json!({ "error": { "message": message, "type": "gigachat_error", "code": status } }))
+    json_reply(
+        status,
+        &json!({ "error": { "message": message, "type": "gigachat_error", "code": status } }),
+    )
 }
 
 /// The context window of a model, in tokens (GigaChat 4 has a million; the older ones are smaller).
@@ -880,7 +1001,10 @@ fn models(st: &Arc<State>) -> Reply {
             return json_reply(200, v);
         }
     }
-    let v = match st.call("GET", "/models", None).and_then(|r| r.into_json::<Value>().map_err(|e| (502, e.to_string()))) {
+    let v = match st
+        .call("GET", "/models", None)
+        .and_then(|r| r.into_json::<Value>().map_err(|e| (502, e.to_string())))
+    {
         Ok(v) => v,
         Err((code, msg)) => return error_reply(code, &msg),
     };
@@ -924,7 +1048,10 @@ fn chat(st: &Arc<State>, body: &str) -> Reply {
         Err((code, msg)) => return error_reply(code, &msg),
     };
     let model = giga["model"].as_str().unwrap_or("GigaChat").to_string();
-    if std::env::var("GIGACHAT_DEBUG").map(|v| !v.is_empty() && v != "0").unwrap_or(false) {
+    if std::env::var("GIGACHAT_DEBUG")
+        .map(|v| !v.is_empty() && v != "0")
+        .unwrap_or(false)
+    {
         let s = giga.to_string();
         eprintln!("→ GigaChat: {}", truncate_chars(&s, 4000));
     }
@@ -946,7 +1073,10 @@ fn chat(st: &Arc<State>, body: &str) -> Reply {
         };
         return tiny_http::Response::new(
             tiny_http::StatusCode(200),
-            vec![header("Content-Type", "text/event-stream; charset=utf-8"), header("Cache-Control", "no-cache")],
+            vec![
+                header("Content-Type", "text/event-stream; charset=utf-8"),
+                header("Cache-Control", "no-cache"),
+            ],
             Box::new(stream) as Box<dyn Read + Send>,
             None,
             None,
@@ -954,7 +1084,11 @@ fn chat(st: &Arc<State>, body: &str) -> Reply {
     }
     match resp.into_json::<Value>() {
         Ok(v) => {
-            let answer = if st.cfg.openai_compat { from_openai(&v, &model) } else { from_giga(&v, &model) };
+            let answer = if st.cfg.openai_compat {
+                from_openai(&v, &model)
+            } else {
+                from_giga(&v, &model)
+            };
             json_reply(200, &answer)
         }
         Err(e) => error_reply(502, &format!("GigaChat: непонятный ответ: {e}")),
@@ -967,11 +1101,20 @@ const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
     let t = Instant::now();
     let method = rq.method().to_string();
-    let path = rq.url().split('?').next().unwrap_or("").trim_end_matches('/').to_string();
+    let path = rq
+        .url()
+        .split('?')
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .to_string();
     // Read as bytes: a body that is not UTF-8 (a console in another code page) must not come out empty.
     // One byte over the limit is read to tell "exactly at the limit" from "over it".
     let mut raw = Vec::new();
-    let _ = rq.as_reader().take(MAX_BODY_BYTES + 1).read_to_end(&mut raw);
+    let _ = rq
+        .as_reader()
+        .take(MAX_BODY_BYTES + 1)
+        .read_to_end(&mut raw);
     if raw.len() as u64 > MAX_BODY_BYTES {
         let _ = rq.respond(error_reply(413, "Тело запроса слишком большое"));
         eprintln!("{method} {path} → 413 ({} мс)", t.elapsed().as_millis());
@@ -981,7 +1124,9 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
     let reply = match (method.as_str(), path.as_str()) {
         ("GET", "/v1/models") | ("GET", "/models") => models(st),
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => chat(st, &body),
-        ("GET", "") | ("GET", "/v1") => json_reply(200, &json!({ "ok": true, "service": "gigachat-openai" })),
+        ("GET", "") | ("GET", "/v1") => {
+            json_reply(200, &json!({ "ok": true, "service": "gigachat-openai" }))
+        }
         ("GET", "/healthz") | ("GET", "/health") => json_reply(200, &json!({ "ok": true })),
         _ => error_reply(404, &format!("Нет такого адреса: {method} {path}")),
     };
@@ -991,18 +1136,52 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
 }
 
 fn main() {
+    // A tiny command-line interface: enough to print the version and the settings without starting the server.
+    if std::env::args().any(|a| a == "--version" || a == "-V") {
+        println!("gigachat-openai {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if std::env::args().any(|a| a == "--help" || a == "-h") {
+        println!(
+            concat!(
+                "gigachat-openai {}\n",
+                "A local OpenAI-compatible server in front of the GigaChat API.\n\n",
+                "Usage: gigachat-openai\n\n",
+                "Environment:\n",
+                "  GIGACHAT_AUTH_KEY     GigaChat authorization key (required)\n",
+                "  GIGACHAT_AUTH_KEY_2   second key, served on GIGACHAT_PORT_2\n",
+                "  GIGACHAT_PORT         first port, 8790 by default\n",
+                "  GIGACHAT_PORT_2       second port, 8791 by default\n",
+                "  GIGACHAT_SCOPE        GIGACHAT_API_PERS (default), GIGACHAT_API_B2B, GIGACHAT_API_CORP\n",
+                "  GIGACHAT_CONCURRENCY  requests to GigaChat at once, 1 by default\n",
+                "  GIGACHAT_DEBUG=1      log the request body sent to GigaChat\n",
+                "See README.md for the other settings.",
+            ),
+            env!("CARGO_PKG_VERSION")
+        );
+        return;
+    }
     let auth_key = env("GIGACHAT_AUTH_KEY", "");
     let auth_key_2 = env("GIGACHAT_AUTH_KEY_2", "");
     if auth_key.is_empty() && auth_key_2.is_empty() {
-        eprintln!("Нет ключа: задайте GIGACHAT_AUTH_KEY (и/или GIGACHAT_AUTH_KEY_2 для GigaChat 4).");
+        eprintln!(
+            "Нет ключа: задайте GIGACHAT_AUTH_KEY (и/или GIGACHAT_AUTH_KEY_2 для GigaChat 4)."
+        );
         std::process::exit(2);
     }
     // The Russian Trusted Root CA, added to the roots this program trusts (Windows' own stay; nothing is installed):
     // built in (russian_trusted_root_ca.crt from Gosuslugi, SHA-256 D2:6D:2D:02…:CA:8E:CF:31, valid until 2032), or
     // another file named by GIGACHAT_CA.
     const BUILT_IN_CA: &[u8] = include_bytes!("../russian_trusted_root_ca.crt");
-    let (ca_bytes, ca_from) = match std::env::var("GIGACHAT_CA").ok().filter(|p| !p.trim().is_empty()) {
-        Some(p) => (std::fs::read(&p).unwrap_or_else(|e| panic!("Не удалось прочитать сертификат {p}: {e}")), p),
+    let (ca_bytes, ca_from) = match std::env::var("GIGACHAT_CA")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+    {
+        Some(p) => (
+            std::fs::read(&p)
+                .unwrap_or_else(|e| panic!("Не удалось прочитать сертификат {p}: {e}")),
+            p,
+        ),
         None => (BUILT_IN_CA.to_vec(), "встроенный".to_string()),
     };
     let ca = native_tls::Certificate::from_pem(&ca_bytes)
@@ -1018,11 +1197,29 @@ fn main() {
         .timeout_read(Duration::from_secs(600))
         .build();
     // The list of servers: the first key and, if given, the second (GigaChat 4).
-    let api_url = env("GIGACHAT_API_URL", "https://api.giga.chat/v1").trim_end_matches('/').to_string();
-    let api_url_2 = env("GIGACHAT_API_URL_2", "https://api.aistudio.giga.chat/v1").trim_end_matches('/').to_string();
+    let api_url = env("GIGACHAT_API_URL", "https://api.giga.chat/v1")
+        .trim_end_matches('/')
+        .to_string();
+    let api_url_2 = env("GIGACHAT_API_URL_2", "https://api.aistudio.giga.chat/v1")
+        .trim_end_matches('/')
+        .to_string();
     // api.aistudio.giga.chat is OpenAI-compatible: there tools must be passed through, not translated.
-    let compat = env("GIGACHAT_OPENAI_COMPAT", if api_url.contains("aistudio") { "1" } else { "0" }) != "0";
-    let compat_2 = env("GIGACHAT_OPENAI_COMPAT_2", if api_url_2.contains("aistudio") { "1" } else { "0" }) != "0";
+    let compat = env(
+        "GIGACHAT_OPENAI_COMPAT",
+        if api_url.contains("aistudio") {
+            "1"
+        } else {
+            "0"
+        },
+    ) != "0";
+    let compat_2 = env(
+        "GIGACHAT_OPENAI_COMPAT_2",
+        if api_url_2.contains("aistudio") {
+            "1"
+        } else {
+            "0"
+        },
+    ) != "0";
     let mut configs: Vec<(Config, &'static str)> = Vec::new();
     if !auth_key.is_empty() {
         // The first key may be a plain authorization key or an already-issued Bearer token, same as the second.
@@ -1031,17 +1228,27 @@ fn main() {
             Config {
                 auth_key,
                 scope: env("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
-                oauth_url: env("GIGACHAT_OAUTH_URL", "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"),
+                oauth_url: env(
+                    "GIGACHAT_OAUTH_URL",
+                    "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+                ),
                 api_url: api_url.clone(),
                 port: env("GIGACHAT_PORT", "8790").parse().unwrap_or(8790),
                 bearer_token: bearer,
-                concurrency: env("GIGACHAT_CONCURRENCY", if bearer && compat { "4" } else { "1" })
-                    .parse()
-                    .unwrap_or(1)
-                    .max(1),
+                concurrency: env(
+                    "GIGACHAT_CONCURRENCY",
+                    if bearer && compat { "4" } else { "1" },
+                )
+                .parse()
+                .unwrap_or(1)
+                .max(1),
                 openai_compat: compat,
             },
-            if bearer { "Bearer-токен" } else { "GigaChat" },
+            if bearer {
+                "Bearer-токен"
+            } else {
+                "GigaChat"
+            },
         ));
     }
     if !auth_key_2.is_empty() {
@@ -1050,7 +1257,10 @@ fn main() {
             Config {
                 auth_key: auth_key_2,
                 scope: env("GIGACHAT_SCOPE_2", "GIGACHAT_API_PERS"),
-                oauth_url: env("GIGACHAT_OAUTH_URL_2", "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"),
+                oauth_url: env(
+                    "GIGACHAT_OAUTH_URL_2",
+                    "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
+                ),
                 api_url: api_url_2.clone(),
                 port: env("GIGACHAT_PORT_2", "8791").parse().unwrap_or(8791),
                 bearer_token: bearer,
@@ -1060,7 +1270,11 @@ fn main() {
                     .max(1),
                 openai_compat: compat_2,
             },
-            if bearer { "Bearer-токен (GigaChat 4)" } else { "GigaChat 4" },
+            if bearer {
+                "Bearer-токен (GigaChat 4)"
+            } else {
+                "GigaChat 4"
+            },
         ));
     }
 
@@ -1077,7 +1291,10 @@ fn main() {
             }
         };
         started += 1;
-        eprintln!("gigachat-openai ({label}): http://{addr}/v1 (GigaChat, {}{ca_note})", cfg.scope);
+        eprintln!(
+            "gigachat-openai ({label}): http://{addr}/v1 (GigaChat, {}{ca_note})",
+            cfg.scope
+        );
         let st = Arc::new(State {
             cfg,
             http: http.clone(),
@@ -1133,12 +1350,27 @@ mod tests {
         let m = g["messages"].as_array().unwrap();
         assert_eq!(m[0], json!({ "role": "system", "content": "Ты помощник." }));
         assert_eq!(m[1], json!({ "role": "user", "content": "Погода?" }));
-        assert_eq!(m[2]["function_call"], json!({ "name": "weather", "arguments": { "city": "Москва" } }));
-        assert_eq!(m[2]["functions_state_id"], "6f1e0f8c-1b2a-4c3d-9e8f-0123456789ab");
-        assert_eq!(m[3], json!({ "role": "function", "name": "weather", "content": "{\"result\":\"+5, дождь\"}" }));
-        assert_eq!(m[4]["function_call"], json!({ "name": "time", "arguments": {} }));
+        assert_eq!(
+            m[2]["function_call"],
+            json!({ "name": "weather", "arguments": { "city": "Москва" } })
+        );
+        assert_eq!(
+            m[2]["functions_state_id"],
+            "6f1e0f8c-1b2a-4c3d-9e8f-0123456789ab"
+        );
+        assert_eq!(
+            m[3],
+            json!({ "role": "function", "name": "weather", "content": "{\"result\":\"+5, дождь\"}" })
+        );
+        assert_eq!(
+            m[4]["function_call"],
+            json!({ "name": "time", "arguments": {} })
+        );
         assert!(m[4].get("functions_state_id").is_none());
-        assert_eq!(m[5], json!({ "role": "function", "name": "time", "content": "{\"now\":\"12:00\"}" }));
+        assert_eq!(
+            m[5],
+            json!({ "role": "function", "name": "time", "content": "{\"now\":\"12:00\"}" })
+        );
         assert_eq!(g["functions"][0]["name"], "weather");
         assert_eq!(g["function_call"], "auto");
         assert_eq!(g["temperature"], 0.01);
@@ -1152,8 +1384,14 @@ mod tests {
         assert!(to_giga(&none, None).unwrap().get("functions").is_none());
         let mut named = base.clone();
         named["tool_choice"] = json!({ "type": "function", "function": { "name": "f" } });
-        assert_eq!(to_giga(&named, None).unwrap()["function_call"], json!({ "name": "f" }));
-        assert_eq!(to_giga(&base, None).unwrap()["functions"][0]["parameters"], json!({ "type": "object", "properties": {} }));
+        assert_eq!(
+            to_giga(&named, None).unwrap()["function_call"],
+            json!({ "name": "f" })
+        );
+        assert_eq!(
+            to_giga(&base, None).unwrap()["functions"][0]["parameters"],
+            json!({ "type": "object", "properties": {} })
+        );
     }
 
     #[test]
@@ -1166,7 +1404,13 @@ mod tests {
             { "type": "image_url", "image_url": { "url": "data:image/png;base64,AAAA" } },
             { "type": "image_url", "image_url": "https://x/y.jpg" }
         ]);
-        assert_eq!(image_urls(&content), vec!["data:image/png;base64,AAAA".to_string(), "https://x/y.jpg".to_string()]);
+        assert_eq!(
+            image_urls(&content),
+            vec![
+                "data:image/png;base64,AAAA".to_string(),
+                "https://x/y.jpg".to_string()
+            ]
+        );
         assert_eq!(text_of(&content), "Что тут?");
     }
 
@@ -1186,7 +1430,12 @@ mod tests {
         let o = from_giga(&v, "m");
         assert_eq!(o["choices"][0]["message"]["reasoning_content"], "думал так");
         let mut sent = false;
-        let c = chunk_from_giga(&json!({ "choices": [{ "index": 0, "delta": { "reasoning_content": "дум" } }] }), "id", "m", &mut sent);
+        let c = chunk_from_giga(
+            &json!({ "choices": [{ "index": 0, "delta": { "reasoning_content": "дум" } }] }),
+            "id",
+            "m",
+            &mut sent,
+        );
         assert_eq!(c["choices"][0]["delta"]["reasoning_content"], "дум");
     }
 
@@ -1221,7 +1470,10 @@ mod tests {
         let o = from_openai(&v, "m");
         assert_eq!(o["choices"][0]["finish_reason"], "tool_calls");
         assert_eq!(o["choices"][0]["message"]["reasoning_content"], "думаю");
-        assert_eq!(o["choices"][0]["message"]["tool_calls"][0]["function"]["name"], "f");
+        assert_eq!(
+            o["choices"][0]["message"]["tool_calls"][0]["function"]["name"],
+            "f"
+        );
         assert_eq!(o["choices"][0]["message"]["content"], Value::Null);
     }
 
@@ -1238,8 +1490,14 @@ mod tests {
         let c = &o["choices"][0];
         assert_eq!(c["finish_reason"], "tool_calls");
         assert_eq!(c["message"]["content"], Value::Null);
-        assert_eq!(c["message"]["tool_calls"][0]["id"], "call_6f1e0f8c-1b2a-4c3d-9e8f-0123456789ab");
-        assert_eq!(c["message"]["tool_calls"][0]["function"]["arguments"], "{\"city\":\"Москва\"}");
+        assert_eq!(
+            c["message"]["tool_calls"][0]["id"],
+            "call_6f1e0f8c-1b2a-4c3d-9e8f-0123456789ab"
+        );
+        assert_eq!(
+            c["message"]["tool_calls"][0]["function"]["arguments"],
+            "{\"city\":\"Москва\"}"
+        );
         assert_eq!(o["usage"]["prompt_tokens_details"]["cached_tokens"], 4);
         assert_eq!(o["object"], "chat.completion");
     }
@@ -1248,19 +1506,43 @@ mod tests {
     fn plain_answer_and_stream_chunks() {
         let v = json!({ "choices": [{ "index": 0, "finish_reason": "stop", "message": { "role": "assistant", "content": "Привет" } }] });
         let o = from_giga(&v, "GigaChat");
-        assert_eq!(o["choices"][0]["message"], json!({ "role": "assistant", "content": "Привет" }));
+        assert_eq!(
+            o["choices"][0]["message"],
+            json!({ "role": "assistant", "content": "Привет" })
+        );
         assert_eq!(o["model"], "GigaChat");
 
         let mut sent = false;
-        let a = chunk_from_giga(&json!({ "choices": [{ "index": 0, "delta": { "content": "При" } }] }), "id1", "m", &mut sent);
-        assert_eq!(a["choices"][0]["delta"], json!({ "role": "assistant", "content": "При" }));
+        let a = chunk_from_giga(
+            &json!({ "choices": [{ "index": 0, "delta": { "content": "При" } }] }),
+            "id1",
+            "m",
+            &mut sent,
+        );
+        assert_eq!(
+            a["choices"][0]["delta"],
+            json!({ "role": "assistant", "content": "При" })
+        );
         assert_eq!(a["choices"][0]["finish_reason"], Value::Null);
-        let b = chunk_from_giga(&json!({ "choices": [{ "index": 0, "delta": { "content": "вет" }, "finish_reason": "stop" }] }), "id1", "m", &mut sent);
+        let b = chunk_from_giga(
+            &json!({ "choices": [{ "index": 0, "delta": { "content": "вет" }, "finish_reason": "stop" }] }),
+            "id1",
+            "m",
+            &mut sent,
+        );
         assert_eq!(b["choices"][0]["delta"], json!({ "content": "вет" }));
         assert_eq!(b["choices"][0]["finish_reason"], "stop");
-        let f = chunk_from_giga(&json!({ "choices": [{ "index": 0, "delta": { "function_call": { "name": "f", "arguments": { "a": 1 } } }, "finish_reason": "function_call" }] }), "id1", "m", &mut sent);
+        let f = chunk_from_giga(
+            &json!({ "choices": [{ "index": 0, "delta": { "function_call": { "name": "f", "arguments": { "a": 1 } } }, "finish_reason": "function_call" }] }),
+            "id1",
+            "m",
+            &mut sent,
+        );
         assert_eq!(f["choices"][0]["delta"]["tool_calls"][0]["index"], 0);
-        assert_eq!(f["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"], "{\"a\":1}");
+        assert_eq!(
+            f["choices"][0]["delta"]["tool_calls"][0]["function"]["arguments"],
+            "{\"a\":1}"
+        );
         assert_eq!(f["choices"][0]["finish_reason"], "tool_calls");
     }
 
@@ -1268,7 +1550,8 @@ mod tests {
     fn stream_reader_converts_lines() {
         let up = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"а\"}}]}\n\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"б\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}\n\ndata: [DONE]\n\n";
         let mut s = Stream {
-            up: BufReader::new(Box::new(std::io::Cursor::new(up.as_bytes().to_vec())) as Box<dyn Read + Send + Sync>),
+            up: BufReader::new(Box::new(std::io::Cursor::new(up.as_bytes().to_vec()))
+                as Box<dyn Read + Send + Sync>),
             out: Vec::new(),
             at: 0,
             done: false,
@@ -1282,7 +1565,9 @@ mod tests {
         s.read_to_string(&mut text).unwrap();
         let events: Vec<&str> = text.split("\n\n").filter(|e| !e.is_empty()).collect();
         assert_eq!(events.len(), 3);
-        assert!(events[0].contains("\"content\":\"а\"") && events[0].contains("\"role\":\"assistant\""));
+        assert!(
+            events[0].contains("\"content\":\"а\"") && events[0].contains("\"role\":\"assistant\"")
+        );
         assert!(events[1].contains("\"total_tokens\":3"));
         assert_eq!(events[2], "data: [DONE]");
     }

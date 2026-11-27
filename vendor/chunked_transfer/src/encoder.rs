@@ -39,7 +39,7 @@ where
     flush_after_write: bool,
 }
 
-const MAX_CHUNK_SIZE: usize = std::u32::MAX as usize;
+const MAX_CHUNK_SIZE: usize = u32::MAX as usize;
 // This accounts for four hex digits (enough to hold a u32) plus two bytes
 // for the \r\n
 const MAX_HEADER_SIZE: usize = 6;
@@ -66,7 +66,8 @@ where
     }
 
     pub fn with_chunks_size(output: W, chunks: usize) -> Encoder<W> {
-        let chunks_size = chunks.min(MAX_CHUNK_SIZE);
+        // A zero-sized chunk would never make progress; keep at least one byte per chunk.
+        let chunks_size = chunks.max(1).min(MAX_CHUNK_SIZE);
         let mut encoder = Encoder {
             output,
             chunks_size,
