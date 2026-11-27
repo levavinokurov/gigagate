@@ -30,7 +30,7 @@ jobs:
           New-Item -ItemType Directory -Force dist | Out-Null
           Copy-Item target/release/gigachat-openai.exe dist/
           Copy-Item target/release/gigachat-manager.exe dist/
-          Copy-Item start-manager.bat dist/
+          Copy-Item "СТАРТ.bat" dist/
           Copy-Item install-autostart.ps1 dist/
           Copy-Item uninstall-autostart.ps1 dist/
           Copy-Item README.md dist/
