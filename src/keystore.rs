@@ -4,29 +4,65 @@
 //! DPAPI ties the encryption to the current Windows user: the file cannot be read from another
 //! account or machine, and it is not plain text (unlike a value in the user environment variables).
 //!
-//! The environment variables `GIGACHAT_AUTH_KEY` / `GIGACHAT_AUTH_KEY_2` are still accepted as a
-//! fallback for the first run. The terminal panel moves them into the encrypted store and removes
-//! the plain-text copies.
+//! Up to `MAX_KEYS` (10) keys are kept: slots 1..=10. The environment variables `GIGACHAT_AUTH_KEY`
+//! / `GIGACHAT_AUTH_KEY_2` … `GIGACHAT_AUTH_KEY_10` are still accepted as a fallback for the first
+//! run. The terminal panel moves them into the encrypted store and removes the plain-text copies.
 
 use std::io;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-pub const KEY1: &str = "GIGACHAT_AUTH_KEY";
-pub const KEY2: &str = "GIGACHAT_AUTH_KEY_2";
+/// How many keys the store and the server support.
+pub const MAX_KEYS: usize = 10;
+
+/// The environment variable (and JSON field) of a key slot: 1 → GIGACHAT_AUTH_KEY,
+/// 2 → GIGACHAT_AUTH_KEY_2, … 10 → GIGACHAT_AUTH_KEY_10.
+pub fn env_name(slot: usize) -> String {
+    if slot <= 1 {
+        "GIGACHAT_AUTH_KEY".to_string()
+    } else {
+        format!("GIGACHAT_AUTH_KEY_{slot}")
+    }
+}
 
 const MAGIC: &[u8] = b"GCOK1\0";
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+/// Keys by slot: `keys[i]` is slot `i + 1`. Always `MAX_KEYS` long, so the panel can index freely.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Keys {
-    pub key1: Option<String>,
-    pub key2: Option<String>,
+    pub keys: Vec<Option<String>>,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            keys: vec![None; MAX_KEYS],
+        }
+    }
 }
 
 impl Keys {
     pub fn any(&self) -> bool {
-        self.key1.is_some() || self.key2.is_some()
+        self.keys.iter().any(|k| k.is_some())
+    }
+
+    /// The key of a slot (1-based); `None` when the slot is empty or out of range.
+    pub fn get(&self, slot: usize) -> Option<&str> {
+        slot.checked_sub(1)
+            .and_then(|i| self.keys.get(i))
+            .and_then(|k| k.as_deref())
+    }
+
+    /// Sets (or clears, with `None`) the key of a slot (1-based).
+    pub fn set(&mut self, slot: usize, key: Option<String>) {
+        if let Some(cell) = slot.checked_sub(1).and_then(|i| self.keys.get_mut(i)) {
+            *cell = key;
+        }
+    }
+
+    pub fn count(&self) -> usize {
+        self.keys.iter().filter(|k| k.is_some()).count()
     }
 }
 
@@ -52,22 +88,21 @@ fn load_at(path: &Path) -> Option<Keys> {
     let body = bytes.strip_prefix(MAGIC)?;
     let plain = dpapi::unprotect(body)?;
     let v: Value = serde_json::from_slice(&plain).ok()?;
-    Some(Keys {
-        key1: v[KEY1].as_str().filter(|s| !s.is_empty()).map(String::from),
-        key2: v[KEY2].as_str().filter(|s| !s.is_empty()).map(String::from),
-    })
+    let mut keys = Keys::default();
+    for slot in 1..=MAX_KEYS {
+        let name = env_name(slot);
+        if let Some(k) = v[&name].as_str().filter(|s| !s.is_empty()) {
+            keys.set(slot, Some(k.to_string()));
+        }
+    }
+    Some(keys)
 }
 
 fn save_at(path: &Path, keys: &Keys) -> io::Result<()> {
     let mut map = serde_json::Map::new();
-    if let Some(k) = &keys.key1 {
-        if !k.is_empty() {
-            map.insert(KEY1.to_string(), json!(k));
-        }
-    }
-    if let Some(k) = &keys.key2 {
-        if !k.is_empty() {
-            map.insert(KEY2.to_string(), json!(k));
+    for slot in 1..=MAX_KEYS {
+        if let Some(k) = keys.get(slot).filter(|k| !k.is_empty()) {
+            map.insert(env_name(slot), json!(k));
         }
     }
     let plain = Value::Object(map).to_string();
@@ -235,14 +270,32 @@ mod tests {
     #[test]
     fn store_roundtrip() {
         let path = std::env::temp_dir().join(format!("gco-keys-{}.dat", std::process::id()));
-        let keys = Keys {
-            key1: Some("one".into()),
-            key2: Some("two".into()),
-        };
+        let mut keys = Keys::default();
+        keys.set(1, Some("one".into()));
+        keys.set(2, Some("two".into()));
+        keys.set(5, Some("five".into()));
+        keys.set(MAX_KEYS, Some("ten".into()));
+        assert_eq!(keys.count(), 4);
         save_at(&path, &keys).expect("save");
         let got = load_at(&path).expect("load");
         assert_eq!(got, keys);
+        assert_eq!(got.get(1), Some("one"));
+        assert_eq!(got.get(3), None);
+        assert_eq!(got.get(MAX_KEYS), Some("ten"));
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("tmp"));
+    }
+
+    #[test]
+    fn env_names_match_slots() {
+        assert_eq!(env_name(1), "GIGACHAT_AUTH_KEY");
+        assert_eq!(env_name(2), "GIGACHAT_AUTH_KEY_2");
+        assert_eq!(env_name(10), "GIGACHAT_AUTH_KEY_10");
+        let mut keys = Keys::default();
+        keys.set(0, Some("x".into()));
+        keys.set(11, Some("y".into()));
+        assert!(!keys.any());
+        assert_eq!(keys.get(0), None);
+        assert_eq!(keys.get(11), None);
     }
 }

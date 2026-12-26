@@ -1472,12 +1472,12 @@ fn print_help() {
             "  gigagate --version    версия\n",
             "  gigagate --help       эта справка\n\n",
             "Настройки (переменные окружения):\n",
-            "  GIGACHAT_AUTH_KEY     ключ GigaChat (запасной вариант)\n",
-            "  GIGACHAT_AUTH_KEY_2   второй ключ, порт GIGACHAT_PORT_2\n",
-            "  GIGACHAT_PORT         8790 по умолчанию\n",
-            "  GIGACHAT_PORT_2       8791 по умолчанию\n",
-            "  GIGACHAT_SCOPE        GIGACHAT_API_PERS (по умолчанию), _B2B, _CORP\n",
-            "  GIGACHAT_CONCURRENCY  запросов к GigaChat одновременно, 1 по умолчанию\n",
+            "  GIGACHAT_AUTH_KEY     ключ 1 (запасной вариант, если не в хранилище)\n",
+            "  GIGACHAT_AUTH_KEY_2 … GIGACHAT_AUTH_KEY_10   ключи 2…10, порты 8791…8799\n",
+            "  GIGACHAT_PORT         8790 по умолчанию; GIGACHAT_PORT_N — порт ключа N\n",
+            "  GIGACHAT_API_URL      по умолчанию https://api.giga.chat/v1; GIGACHAT_API_URL_N — для ключа N\n",
+            "  GIGACHAT_SCOPE        GIGACHAT_API_PERS (по умолчанию), _B2B, _CORP (GIGACHAT_SCOPE_N — для ключа N)\n",
+            "  GIGACHAT_CONCURRENCY  запросов к GigaChat одновременно: 1, для Bearer-токена — 4\n",
             "  GIGACHAT_DEBUG=1      печатать тело запроса в GigaChat\n\n",
             "Ключи читаются из DPAPI-хранилища первыми; переменные — запасной вариант.\n",
             "Подробности — в README.md.",
@@ -1490,32 +1490,25 @@ fn run_server() {
     // Keys come from the DPAPI-encrypted store. Plain environment variables are still accepted as a fallback
     // for the first run; the terminal panel moves them into the store and removes the plain-text copies.
     let stored = keystore::load();
-    let env1 = env(keystore::KEY1, "");
-    let env2 = env(keystore::KEY2, "");
-    let auth_key = stored
-        .as_ref()
-        .and_then(|k| k.key1.clone())
-        .unwrap_or_else(|| env1.clone());
-    let auth_key_2 = stored
-        .as_ref()
-        .and_then(|k| k.key2.clone())
-        .unwrap_or_else(|| env2.clone());
-    if stored.is_none() && (!env1.is_empty() || !env2.is_empty()) {
-        // A first start after the update: keep the keys, but no longer in plain sight.
-        let keys = keystore::Keys {
-            key1: (!env1.is_empty()).then(|| env1.clone()),
-            key2: (!env2.is_empty()).then(|| env2.clone()),
-        };
-        if keystore::save(&keys).is_ok() {
-            eprintln!("Ключи перенесены в зашифрованное хранилище (DPAPI).");
+    let mut keys = stored.clone().unwrap_or_default();
+    for slot in 1..=keystore::MAX_KEYS {
+        let name = keystore::env_name(slot);
+        let v = env(&name, "");
+        if !v.is_empty() && keys.get(slot).is_none() {
+            keys.set(slot, Some(v));
         }
+    }
+    if stored.is_none() && keys.any() && keystore::save(&keys).is_ok() {
+        // A first start after installation: keep the keys, but no longer in plain sight.
+        eprintln!("Ключи перенесены в зашифрованное хранилище (DPAPI).");
     }
     if stored.is_some() {
         eprintln!("Ключи: зашифрованное хранилище (DPAPI).");
     }
-    if auth_key.is_empty() && auth_key_2.is_empty() {
+    if !keys.any() {
         eprintln!(
-            "Нет ключа: задайте его в панели (gigagate без аргументов) или в переменных GIGACHAT_AUTH_KEY / GIGACHAT_AUTH_KEY_2."
+            "Нет ключа: задайте его в панели (gigagate без аргументов) или в переменных GIGACHAT_AUTH_KEY … GIGACHAT_AUTH_KEY_{}.",
+            keystore::MAX_KEYS
         );
         std::process::exit(2);
     }
@@ -1546,85 +1539,67 @@ fn run_server() {
         .timeout_connect(Duration::from_secs(15))
         .timeout_read(Duration::from_secs(600))
         .build();
-    // The list of servers: the first key and, if given, the second (GigaChat 4).
-    let api_url = env("GIGACHAT_API_URL", "https://api.giga.chat/v1")
-        .trim_end_matches('/')
-        .to_string();
-    let api_url_2 = env("GIGACHAT_API_URL_2", "https://api.aistudio.giga.chat/v1")
-        .trim_end_matches('/')
-        .to_string();
-    // api.aistudio.giga.chat is OpenAI-compatible: there tools must be passed through, not translated.
-    let compat = env(
-        "GIGACHAT_OPENAI_COMPAT",
-        if api_url.contains("aistudio") {
-            "1"
+    // One server per key: slot 1 → port 8790, slot 2 → 8791, … slot 10 → 8799 (GIGACHAT_PORT[_N] overrides).
+    let mut configs: Vec<(Config, String)> = Vec::new();
+    for slot in 1..=keystore::MAX_KEYS {
+        let Some(auth_key) = keys.get(slot).map(String::from) else {
+            continue;
+        };
+        let suffix = if slot == 1 {
+            String::new()
         } else {
-            "0"
-        },
-    ) != "0";
-    let compat_2 = env(
-        "GIGACHAT_OPENAI_COMPAT_2",
-        if api_url_2.contains("aistudio") {
-            "1"
+            format!("_{slot}")
+        };
+        // The first key goes to api.giga.chat, the second (as before) to the OpenAI-compatible aistudio;
+        // the rest default to api.giga.chat too.
+        let def_api = if slot == 2 {
+            "https://api.aistudio.giga.chat/v1"
         } else {
-            "0"
-        },
-    ) != "0";
-    let mut configs: Vec<(Config, &'static str)> = Vec::new();
-    if !auth_key.is_empty() {
-        // The first key may be a plain authorization key or an already-issued Bearer token, same as the second.
+            "https://api.giga.chat/v1"
+        };
+        let api_url = env(&format!("GIGACHAT_API_URL{suffix}"), def_api)
+            .trim_end_matches('/')
+            .to_string();
+        // An OpenAI-compatible endpoint (api.aistudio.giga.chat) gets tools as is, without translation.
+        let compat = env(
+            &format!("GIGACHAT_OPENAI_COMPAT{suffix}"),
+            if api_url.contains("aistudio") {
+                "1"
+            } else {
+                "0"
+            },
+        ) != "0";
         let bearer = is_bearer_token(&auth_key);
+        let def_port = (8790 + slot as u16 - 1).to_string();
+        let label = match (slot, bearer) {
+            (1, false) => "GigaChat".to_string(),
+            (1, true) => "Bearer-токен".to_string(),
+            (n, false) => format!("GigaChat {n}"),
+            (n, true) => format!("Bearer-токен {n}"),
+        };
         configs.push((
             Config {
                 auth_key,
-                scope: env("GIGACHAT_SCOPE", "GIGACHAT_API_PERS"),
+                scope: env(&format!("GIGACHAT_SCOPE{suffix}"), "GIGACHAT_API_PERS"),
                 oauth_url: env(
-                    "GIGACHAT_OAUTH_URL",
+                    &format!("GIGACHAT_OAUTH_URL{suffix}"),
                     "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
                 ),
-                api_url: api_url.clone(),
-                port: env("GIGACHAT_PORT", "8790").parse().unwrap_or(8790),
+                api_url,
+                port: env(&format!("GIGACHAT_PORT{suffix}"), &def_port)
+                    .parse()
+                    .unwrap_or(8790 + slot as u16 - 1),
                 bearer_token: bearer,
                 concurrency: env(
-                    "GIGACHAT_CONCURRENCY",
+                    &format!("GIGACHAT_CONCURRENCY{suffix}"),
                     if bearer && compat { "4" } else { "1" },
                 )
                 .parse()
-                .unwrap_or(1)
+                .unwrap_or(if bearer && compat { 4 } else { 1 })
                 .max(1),
                 openai_compat: compat,
             },
-            if bearer {
-                "Bearer-токен"
-            } else {
-                "GigaChat"
-            },
-        ));
-    }
-    if !auth_key_2.is_empty() {
-        let bearer = is_bearer_token(&auth_key_2);
-        configs.push((
-            Config {
-                auth_key: auth_key_2,
-                scope: env("GIGACHAT_SCOPE_2", "GIGACHAT_API_PERS"),
-                oauth_url: env(
-                    "GIGACHAT_OAUTH_URL_2",
-                    "https://ngw.devices.sberbank.ru:9443/api/v2/oauth",
-                ),
-                api_url: api_url_2.clone(),
-                port: env("GIGACHAT_PORT_2", "8791").parse().unwrap_or(8791),
-                bearer_token: bearer,
-                concurrency: env("GIGACHAT_CONCURRENCY_2", if bearer { "4" } else { "1" })
-                    .parse()
-                    .unwrap_or(1)
-                    .max(1),
-                openai_compat: compat_2,
-            },
-            if bearer {
-                "Bearer-токен (GigaChat 4)"
-            } else {
-                "GigaChat 4"
-            },
+            label,
         ));
     }
 

@@ -20,8 +20,12 @@ use crossterm::style::{Attribute, Color, Print, ResetColor, SetAttribute, SetFor
 use crossterm::terminal::{self, Clear, ClearType, EnterAlternateScreen, LeaveAlternateScreen};
 use crossterm::{execute, queue};
 
-const PORT_1: u16 = 8790;
-const PORT_2: u16 = 8791;
+const PORT_BASE: u16 = 8790;
+
+/// The default port of a key slot (1-based): slot 1 → 8790, slot 2 → 8791, … slot 10 → 8799.
+fn port_of(slot: usize) -> u16 {
+    PORT_BASE + slot as u16 - 1
+}
 
 const MENU: [&str; 10] = [
     "Запустить сервер",
@@ -50,12 +54,10 @@ struct App {
     screen: Screen,
     sel: usize,
     message: String,
-    key1: Option<String>,
-    key2: Option<String>,
+    keys: keystore::Keys,
     store_loaded: bool,
     autostart: bool,
-    status1: bool,
-    status2: bool,
+    status: Vec<bool>,
 }
 
 struct Line {
@@ -135,9 +137,17 @@ pub fn run(args: &[String]) -> io::Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--migrate") {
-        let (key1, key2, store_loaded, message) = load_keys();
-        println!("Ключ 1 ({}): {}", keystore::KEY1, key_state(&key1));
-        println!("Ключ 2 ({}): {}", keystore::KEY2, key_state(&key2));
+        let (keys, store_loaded, message) = load_keys();
+        for slot in 1..=keystore::MAX_KEYS {
+            if keys.get(slot).is_some() {
+                println!(
+                    "Ключ {slot} ({}): {}",
+                    keystore::env_name(slot),
+                    key_state(keys.get(slot))
+                );
+            }
+        }
+        println!("Ключей: {} из {}", keys.count(), keystore::MAX_KEYS);
         println!(
             "Хранилище ключей: {}",
             if store_loaded {
@@ -195,7 +205,7 @@ pub fn run(args: &[String]) -> io::Result<()> {
 }
 
 fn make_app(root: PathBuf, exe: PathBuf, log: PathBuf) -> App {
-    let (key1, key2, store_loaded, message) = load_keys();
+    let (keys, store_loaded, message) = load_keys();
     let mut app = App {
         root,
         exe,
@@ -203,12 +213,10 @@ fn make_app(root: PathBuf, exe: PathBuf, log: PathBuf) -> App {
         screen: Screen::Main,
         sel: 0,
         message,
-        key1,
-        key2,
+        keys,
         store_loaded,
         autostart: autostart_enabled(),
-        status1: false,
-        status2: false,
+        status: vec![false; keystore::MAX_KEYS],
     };
     app.refresh();
     app
@@ -264,29 +272,28 @@ fn set_autostart(enabled: bool, exe: &Path) -> Result<(), String> {
 
 /// Merges the encrypted store with the environment fallback, moves plain environment keys into the store and
 /// removes the plain copies once the store is known to contain every key.
-fn load_keys() -> (Option<String>, Option<String>, bool, String) {
+fn load_keys() -> (keystore::Keys, bool, String) {
     let stored = keystore::load();
-    let env1 = env_key(keystore::KEY1);
-    let env2 = env_key(keystore::KEY2);
-    let key1 = stored
-        .as_ref()
-        .and_then(|k| k.key1.clone())
-        .or_else(|| env1.clone());
-    let key2 = stored
-        .as_ref()
-        .and_then(|k| k.key2.clone())
-        .or_else(|| env2.clone());
-    let keys = keystore::Keys {
-        key1: key1.clone(),
-        key2: key2.clone(),
-    };
+    let mut keys = stored.clone().unwrap_or_default();
+    let mut from_env: Vec<String> = Vec::new();
+    for slot in 1..=keystore::MAX_KEYS {
+        let name = keystore::env_name(slot);
+        if let Some(v) = env_key(&name) {
+            if keys.get(slot).is_none() {
+                keys.set(slot, Some(v));
+            }
+            from_env.push(name);
+        }
+    }
     let saved_now = keys.any() && keystore::save(&keys).is_ok();
     let store_loaded = stored.is_some() || saved_now;
     let mut message = String::new();
-    if saved_now && (env1.is_some() || env2.is_some()) {
-        let removed1 = env1.is_some() && delete_user_env(keystore::KEY1);
-        let removed2 = env2.is_some() && delete_user_env(keystore::KEY2);
-        if removed1 || removed2 {
+    if saved_now && !from_env.is_empty() {
+        let mut removed = false;
+        for name in &from_env {
+            removed |= delete_user_env(name);
+        }
+        if removed {
             message =
                 "Ключи перенесены в зашифрованное хранилище и удалены из переменных окружения."
                     .to_string();
@@ -295,7 +302,7 @@ fn load_keys() -> (Option<String>, Option<String>, bool, String) {
         message = "Не удалось сохранить ключи в зашифрованное хранилище — используются переменные окружения."
             .to_string();
     }
-    (key1, key2, store_loaded, message)
+    (keys, store_loaded, message)
 }
 
 /// Removes a plain-text user environment variable after the key has been moved into the encrypted store.
@@ -310,21 +317,33 @@ fn delete_user_env(name: &str) -> bool {
 
 fn print_status(root: &Path, exe: &Path, log: &Path) {
     let stored = keystore::load();
-    let key1 = stored
-        .as_ref()
-        .and_then(|k| k.key1.clone())
-        .or_else(|| env_key(keystore::KEY1));
-    let key2 = stored
-        .as_ref()
-        .and_then(|k| k.key2.clone())
-        .or_else(|| env_key(keystore::KEY2));
+    let mut keys = stored.clone().unwrap_or_default();
+    for slot in 1..=keystore::MAX_KEYS {
+        if keys.get(slot).is_none() {
+            if let Some(v) = env_key(&keystore::env_name(slot)) {
+                keys.set(slot, Some(v));
+            }
+        }
+    }
     println!("gigagate {}", env!("CARGO_PKG_VERSION"));
     println!("Проект: {}", root.display());
     println!("Программа: {}", exe.display());
-    println!("Порт 8790: {}", dot(health(PORT_1)));
-    println!("Порт 8791: {}", dot(health(PORT_2)));
-    println!("Ключ 1 (GIGACHAT_AUTH_KEY): {}", key_state(&key1));
-    println!("Ключ 2 (GIGACHAT_AUTH_KEY_2): {}", key_state(&key2));
+    for slot in 1..=keystore::MAX_KEYS {
+        let alive = health(port_of(slot));
+        if keys.get(slot).is_some() || alive || slot <= 2 {
+            println!("Порт {}: {}", port_of(slot), dot(alive));
+        }
+    }
+    for slot in 1..=keystore::MAX_KEYS {
+        if keys.get(slot).is_some() {
+            println!(
+                "Ключ {slot} ({}): {}",
+                keystore::env_name(slot),
+                key_state(keys.get(slot))
+            );
+        }
+    }
+    println!("Ключей: {} из {}", keys.count(), keystore::MAX_KEYS);
     println!(
         "Хранилище ключей: {}",
         if stored.is_some() {
@@ -398,21 +417,26 @@ pub(crate) fn set_utf8_console() {}
 
 impl App {
     fn refresh(&mut self) {
-        self.status1 = health(PORT_1);
-        self.status2 = health(PORT_2);
+        for slot in 1..=keystore::MAX_KEYS {
+            self.status[slot - 1] = health(port_of(slot));
+        }
+    }
+
+    fn any_running(&self) -> bool {
+        self.status.iter().any(|s| *s)
     }
 
     fn tick(&mut self) -> bool {
-        let (a, b) = (self.status1, self.status2);
+        let old = self.status.clone();
         self.refresh();
-        a != self.status1 || b != self.status2
+        old != self.status
     }
 
     fn start(&mut self) -> String {
-        if self.status1 || self.status2 {
+        if self.any_running() {
             return "Сервер уже запущен.".to_string();
         }
-        if self.key1.is_none() && self.key2.is_none() {
+        if !self.keys.any() {
             return "Нет ключей: сначала «Задать ключ».".to_string();
         }
         if let Some(dir) = self.log.parent() {
@@ -436,11 +460,11 @@ impl App {
             .current_dir(&self.root)
             .stdout(Stdio::from(log))
             .stderr(Stdio::from(log_err));
-        if let Some(k) = &self.key1 {
-            cmd.env("GIGACHAT_AUTH_KEY", k);
-        }
-        if let Some(k) = &self.key2 {
-            cmd.env("GIGACHAT_AUTH_KEY_2", k);
+        // All configured keys go to the server as its plain environment fallback; the server reads its store too.
+        for slot in 1..=keystore::MAX_KEYS {
+            if let Some(k) = self.keys.get(slot) {
+                cmd.env(keystore::env_name(slot), k);
+            }
         }
         if let Err(e) = cmd.spawn() {
             return format!("Не удалось запустить {}: {e}", self.exe.display());
@@ -448,11 +472,11 @@ impl App {
         for _ in 0..40 {
             std::thread::sleep(Duration::from_millis(100));
             self.refresh();
-            if self.status1 || self.status2 {
+            if self.any_running() {
                 break;
             }
         }
-        if self.status1 || self.status2 {
+        if self.any_running() {
             "Сервер запущен.".to_string()
         } else {
             "Процесс запущен, но порты не отвечают — откройте лог.".to_string()
@@ -461,7 +485,7 @@ impl App {
 
     fn stop(&mut self) -> String {
         self.refresh();
-        if !self.status1 && !self.status2 {
+        if !self.any_running() {
             let _ = fs::remove_file(pid_path(&self.root));
             return "Сервер уже остановлен.".to_string();
         }
@@ -478,11 +502,11 @@ impl App {
         for _ in 0..20 {
             std::thread::sleep(Duration::from_millis(100));
             self.refresh();
-            if !self.status1 && !self.status2 {
+            if !self.any_running() {
                 break;
             }
         }
-        if !self.status1 && !self.status2 {
+        if !self.any_running() {
             let _ = fs::remove_file(pid_path(&self.root));
             "Сервер остановлен.".to_string()
         } else if killed {
@@ -508,17 +532,24 @@ impl App {
 
     fn test(&mut self) -> String {
         self.refresh();
-        let s1 = if self.status1 {
-            "8790: OK"
-        } else {
-            "8790: нет ответа"
-        };
-        let s2 = if self.status2 {
-            "8791: OK"
-        } else {
-            "8791: нет ответа"
-        };
-        format!("Связь: {s1}; {s2}")
+        let mut parts = Vec::new();
+        for slot in 1..=keystore::MAX_KEYS {
+            if self.keys.get(slot).is_some() || self.status[slot - 1] {
+                parts.push(format!(
+                    "{}: {}",
+                    port_of(slot),
+                    if self.status[slot - 1] {
+                        "OK"
+                    } else {
+                        "нет ответа"
+                    }
+                ));
+            }
+        }
+        if parts.is_empty() {
+            return "Связь: ключей нет, порты не отвечают".to_string();
+        }
+        format!("Связь: {}", parts.join("; "))
     }
 
     fn act(&mut self) -> bool {
@@ -567,36 +598,16 @@ impl App {
     }
 
     fn save_key(&mut self, which: usize, key: &str) -> String {
-        let name = if which == 1 {
-            keystore::KEY1
-        } else {
-            keystore::KEY2
-        };
-        let previous = if which == 1 {
-            self.key1.clone()
-        } else {
-            self.key2.clone()
-        };
-        if which == 1 {
-            self.key1 = Some(key.to_string());
-        } else {
-            self.key2 = Some(key.to_string());
-        }
-        let keys = keystore::Keys {
-            key1: self.key1.clone(),
-            key2: self.key2.clone(),
-        };
-        match keystore::save(&keys) {
+        let name = keystore::env_name(which);
+        let previous = self.keys.get(which).map(String::from);
+        self.keys.set(which, Some(key.to_string()));
+        match keystore::save(&self.keys) {
             Ok(()) => {
                 self.store_loaded = true;
-                format!("{name} сохранён в зашифрованное хранилище (DPAPI).")
+                format!("Ключ {which} ({name}) сохранён в зашифрованное хранилище (DPAPI).")
             }
             Err(e) => {
-                if which == 1 {
-                    self.key1 = previous;
-                } else {
-                    self.key2 = previous;
-                }
+                self.keys.set(which, previous);
                 format!("Не удалось сохранить {name}: {e}")
             }
         }
@@ -757,7 +768,13 @@ fn handle_key(app: &mut App, k: KeyEvent) -> bool {
                     app.message = "Ввод ключа отменён.".to_string();
                     return false;
                 }
-                KeyCode::Tab => which = if which == 1 { 2 } else { 1 },
+                KeyCode::Tab => {
+                    which = if which >= keystore::MAX_KEYS {
+                        1
+                    } else {
+                        which + 1
+                    }
+                }
                 KeyCode::Backspace => {
                     buf.pop();
                 }
@@ -827,30 +844,39 @@ fn main_lines(app: &App, w: u16) -> Vec<Line> {
     )));
     v.push(Line::plain(format!(" Проект: {}", app.root.display())));
     v.push(Line::plain(sep(w)));
-    v.push(Line::colored(
-        format!(" Порт 8790: {}", dot(app.status1)),
-        if app.status1 {
-            Color::Green
-        } else {
-            Color::DarkGrey
-        },
-    ));
-    v.push(Line::colored(
-        format!(" Порт 8791: {}", dot(app.status2)),
-        if app.status2 {
-            Color::Green
-        } else {
-            Color::DarkGrey
-        },
-    ));
-    v.push(Line::plain(format!(
-        " Ключ 1 (GIGACHAT_AUTH_KEY): {}",
-        key_state(&app.key1)
-    )));
-    v.push(Line::plain(format!(
-        " Ключ 2 (GIGACHAT_AUTH_KEY_2): {}",
-        key_state(&app.key2)
-    )));
+    let running: Vec<String> = (1..=keystore::MAX_KEYS)
+        .filter(|&slot| app.status[slot - 1])
+        .map(|slot| port_of(slot).to_string())
+        .collect();
+    if running.is_empty() {
+        v.push(Line::colored(" Сервер: ○ остановлен", Color::DarkGrey));
+    } else {
+        v.push(Line::colored(
+            format!(" Сервер: ● работает (порты {})", running.join(", ")),
+            Color::Green,
+        ));
+    }
+    if app.keys.any() {
+        v.push(Line::plain(format!(
+            " Ключи ({} из {}):",
+            app.keys.count(),
+            keystore::MAX_KEYS
+        )));
+        for slot in 1..=keystore::MAX_KEYS {
+            if app.keys.get(slot).is_some() {
+                v.push(Line::plain(format!(
+                    "  Ключ {slot} ({}): {}",
+                    keystore::env_name(slot),
+                    key_state(app.keys.get(slot))
+                )));
+            }
+        }
+    } else {
+        v.push(Line::colored(
+            " Ключи не заданы — сервер не запустится.",
+            Color::Yellow,
+        ));
+    }
     v.push(Line::plain(format!(
         " Хранилище ключей: {}",
         if app.store_loaded {
@@ -874,12 +900,6 @@ fn main_lines(app: &App, w: u16) -> Vec<Line> {
             Color::DarkGrey
         },
     ));
-    if app.key1.is_none() && app.key2.is_none() {
-        v.push(Line::colored(
-            " Ключи не заданы — сервер не запустится.",
-            Color::Yellow,
-        ));
-    }
     v.push(Line::plain(sep(w)));
     for (i, label) in MENU.iter().enumerate() {
         let text = format!(" {} {}", if i == app.sel { "▶" } else { " " }, label);
@@ -921,25 +941,22 @@ fn log_lines(app: &App, w: u16, h: u16, scroll: usize) -> Vec<Line> {
 }
 
 fn key_lines(app: &App, w: u16, which: usize, buf: &str) -> Vec<Line> {
-    let name = if which == 1 {
-        "GIGACHAT_AUTH_KEY"
-    } else {
-        "GIGACHAT_AUTH_KEY_2"
-    };
+    let name = keystore::env_name(which);
     let mut v = Vec::new();
-    v.push(Line::title(format!(" Задать ключ: {name}")));
+    v.push(Line::title(format!(" Задать ключ {which}: {name}")));
     v.push(Line::plain(sep(w)));
     v.push(Line::plain(format!(
         " Сейчас: {}",
-        key_state(if which == 1 { &app.key1 } else { &app.key2 })
+        key_state(app.keys.get(which))
     )));
     v.push(Line::plain(""));
     v.push(Line::plain(" Вставьте или введите ключ (ввод скрыт):"));
     v.push(Line::plain(format!(" {}", "*".repeat(buf.chars().count()))));
     v.push(Line::plain(""));
-    v.push(Line::dim(
-        " Enter — сохранить · Tab — другой ключ · Esc — отмена (A здесь — буква ключа)",
-    ));
+    v.push(Line::dim(format!(
+        " Enter — сохранить · Tab — следующий ключ (1–{}) · Esc — отмена (A здесь — буква ключа)",
+        keystore::MAX_KEYS
+    )));
     v
 }
 
@@ -951,7 +968,7 @@ fn dot(ok: bool) -> &'static str {
     }
 }
 
-fn key_state(k: &Option<String>) -> String {
+fn key_state(k: Option<&str>) -> String {
     match k {
         Some(s) => format!("задан ({} симв.)", s.chars().count()),
         None => "не задан".to_string(),
