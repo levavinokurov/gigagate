@@ -1279,7 +1279,10 @@ fn images_generations(st: &Arc<State>, body: &[u8]) -> Reply {
     if req["response_format"].as_str().unwrap_or("b64_json") != "b64_json" {
         return error_reply(400, "Поддерживается только response_format=b64_json");
     }
-    let model = req["model"].as_str().unwrap_or("GigaChat").to_string();
+    let model = req["model"]
+        .as_str()
+        .unwrap_or("GigaChat-2-Max")
+        .to_string();
     let turn = Turn::take(st);
     let mut giga = json!({
         "model": model,
