@@ -18,7 +18,7 @@ crossterm = "0.28"
 chunked_transfer = { path = "vendor/chunked_transfer" }
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = true
 codegen-units = 1
 strip = true
