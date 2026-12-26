@@ -1009,14 +1009,39 @@ fn header(k: &str, v: &str) -> tiny_http::Header {
     tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
 }
 
+/// CORS headers so browser pages on other localhost ports can call the server.
+fn cors_headers() -> Vec<tiny_http::Header> {
+    vec![
+        header("Access-Control-Allow-Origin", "*"),
+        header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
+        header(
+            "Access-Control-Allow-Headers",
+            "Content-Type, Authorization",
+        ),
+    ]
+}
+
 fn json_reply(status: u16, v: &Value) -> Reply {
     let body = v.to_string().into_bytes();
     let len = body.len();
+    let mut headers = vec![header("Content-Type", "application/json; charset=utf-8")];
+    headers.extend(cors_headers());
     tiny_http::Response::new(
         tiny_http::StatusCode(status),
-        vec![header("Content-Type", "application/json; charset=utf-8")],
+        headers,
         Box::new(std::io::Cursor::new(body)) as Box<dyn Read + Send>,
         Some(len),
+        None,
+    )
+}
+
+/// 204 No Content with CORS headers — the answer to a browser's OPTIONS preflight.
+fn no_content() -> Reply {
+    tiny_http::Response::new(
+        tiny_http::StatusCode(204),
+        cors_headers(),
+        Box::new(std::io::Cursor::new(Vec::<u8>::new())) as Box<dyn Read + Send>,
+        Some(0),
         None,
     )
 }
@@ -1042,10 +1067,10 @@ fn context_of(id: &str) -> u64 {
 /// How long the /models answer is served from memory before asking GigaChat again (ms).
 const MODELS_CACHE_MS: u64 = 5 * 60_000;
 
-fn models(st: &Arc<State>) -> Reply {
+fn models_value(st: &Arc<State>) -> Result<Value, (u16, String)> {
     if let Some((at, v)) = st.models_cache.lock().unwrap().as_ref() {
         if now_ms().saturating_sub(*at) < MODELS_CACHE_MS {
-            return json_reply(200, v);
+            return Ok(v.clone());
         }
     }
     // Asking for the models is a request to GigaChat too: it takes its turn like a chat request, so it cannot
@@ -1053,16 +1078,12 @@ fn models(st: &Arc<State>) -> Reply {
     let _turn = Turn::take(st);
     if let Some((at, v)) = st.models_cache.lock().unwrap().as_ref() {
         if now_ms().saturating_sub(*at) < MODELS_CACHE_MS {
-            return json_reply(200, v);
+            return Ok(v.clone());
         }
     }
-    let v = match st
+    let v = st
         .call("GET", "/models", None)
-        .and_then(|r| r.into_json::<Value>().map_err(|e| (502, e.to_string())))
-    {
-        Ok(v) => v,
-        Err((code, msg)) => return error_reply(code, &msg),
-    };
+        .and_then(|r| r.into_json::<Value>().map_err(|e| (502, e.to_string())))?;
     let data: Vec<Value> = v["data"]
         .as_array()
         .into_iter()
@@ -1087,7 +1108,81 @@ fn models(st: &Arc<State>) -> Reply {
         .collect();
     let out = json!({ "object": "list", "data": data });
     *st.models_cache.lock().unwrap() = Some((now_ms(), out.clone()));
-    json_reply(200, &out)
+    Ok(out)
+}
+
+fn models(st: &Arc<State>) -> Reply {
+    match models_value(st) {
+        Ok(v) => json_reply(200, &v),
+        Err((code, msg)) => error_reply(code, &msg),
+    }
+}
+
+/// GET /v1/models/{id}: one model from the same list (SDKs and editors often ask for it by name).
+fn model_one(st: &Arc<State>, id: &str) -> Reply {
+    let id = id.strip_prefix("models/").unwrap_or(id);
+    match models_value(st) {
+        Ok(v) => match v["data"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|m| m["id"].as_str() == Some(id))
+        {
+            Some(m) => json_reply(200, m),
+            None => error_reply(404, &format!("Нет такой модели: {id}")),
+        },
+        Err((code, msg)) => error_reply(code, &msg),
+    }
+}
+
+/// POST /v1/tokens/count: GigaChat counts the tokens of the given texts (OpenAI has no such endpoint).
+fn tokens_count(st: &Arc<State>, body: &[u8]) -> Reply {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return error_reply(400, &format!("Тело запроса — не JSON: {e}")),
+    };
+    if !req.is_object() {
+        return error_reply(400, "Тело запроса должно быть JSON-объектом");
+    }
+    if req["input"].is_null() {
+        return error_reply(400, "Нужно поле input");
+    }
+    let _turn = Turn::take(st);
+    let giga = json!({
+        "model": req["model"].as_str().unwrap_or("GigaChat-2-Max"),
+        "input": req["input"],
+    });
+    match st.call("POST", "/tokens/count", Some(&giga)) {
+        Ok(r) => match r.into_json::<Value>() {
+            Ok(mut v) => {
+                // GigaChat answers with an array of per-text objects; add the OpenAI-ish object field to each.
+                if let Some(arr) = v.as_array_mut() {
+                    for item in arr {
+                        if let Some(o) = item.as_object_mut() {
+                            o.entry("object").or_insert_with(|| json!("tokens"));
+                        }
+                    }
+                } else if let Some(o) = v.as_object_mut() {
+                    o.entry("object").or_insert_with(|| json!("tokens"));
+                }
+                json_reply(200, &v)
+            }
+            Err(e) => error_reply(502, &format!("GigaChat: непонятный ответ: {e}")),
+        },
+        Err((code, msg)) => error_reply(code, &msg),
+    }
+}
+
+/// GET /v1/balance: the account balance from GigaChat (only for accounts that have it).
+fn balance(st: &Arc<State>) -> Reply {
+    let _turn = Turn::take(st);
+    match st.call("GET", "/balance", None) {
+        Ok(r) => match r.into_json::<Value>() {
+            Ok(v) => json_reply(200, &v),
+            Err(e) => error_reply(502, &format!("GigaChat: непонятный ответ: {e}")),
+        },
+        Err((code, msg)) => error_reply(code, &msg),
+    }
 }
 
 fn chat(st: &Arc<State>, body: &[u8]) -> Reply {
@@ -1127,12 +1222,14 @@ fn chat(st: &Arc<State>, body: &[u8]) -> Reply {
             openai: st.cfg.openai_compat,
             _turn: Some(turn),
         };
+        let mut headers = vec![
+            header("Content-Type", "text/event-stream; charset=utf-8"),
+            header("Cache-Control", "no-cache"),
+        ];
+        headers.extend(cors_headers());
         return tiny_http::Response::new(
             tiny_http::StatusCode(200),
-            vec![
-                header("Content-Type", "text/event-stream; charset=utf-8"),
-                header("Cache-Control", "no-cache"),
-            ],
+            headers,
             Box::new(stream) as Box<dyn Read + Send>,
             None,
             None,
@@ -1328,9 +1425,11 @@ fn images_generations(st: &Arc<State>, body: &[u8]) -> Reply {
         done: false,
         _turn: Some(turn),
     };
+    let mut headers = vec![header("Content-Type", "application/json; charset=utf-8")];
+    headers.extend(cors_headers());
     tiny_http::Response::new(
         tiny_http::StatusCode(200),
-        vec![header("Content-Type", "application/json; charset=utf-8")],
+        headers,
         Box::new(stream) as Box<dyn Read + Send>,
         None,
         None,
@@ -1343,6 +1442,9 @@ fn embeddings(st: &Arc<State>, body: &[u8]) -> Reply {
         Ok(v) => v,
         Err(e) => return error_reply(400, &format!("Тело запроса — не JSON: {e}")),
     };
+    if !req.is_object() {
+        return error_reply(400, "Тело запроса должно быть JSON-объектом");
+    }
     if req["input"].is_null() {
         return error_reply(400, "Нужно поле input");
     }
@@ -1354,8 +1456,8 @@ fn embeddings(st: &Arc<State>, body: &[u8]) -> Reply {
     match st.call("POST", "/embeddings", Some(&giga)) {
         Ok(r) => match r.into_json::<Value>() {
             Ok(mut v) => {
-                if v["object"].is_null() {
-                    v["object"] = json!("list");
+                if let Some(o) = v.as_object_mut() {
+                    o.entry("object").or_insert_with(|| json!("list"));
                 }
                 json_reply(200, &v)
             }
@@ -1409,12 +1511,21 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
     }
     // Parsed straight from bytes: no extra copy of the whole body (up to 64 MB with pictures).
     let reply = match (method.as_str(), path.as_str()) {
+        ("OPTIONS", _) => no_content(),
         ("GET", "/v1/models") | ("GET", "/models") => models(st),
+        ("GET", p)
+            if p.starts_with("/v1/models/") || (p.starts_with("/models/") && p != "/models/") =>
+        {
+            let id = p.rsplit('/').next().unwrap_or("");
+            model_one(st, id)
+        }
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => chat(st, &raw),
         ("POST", "/v1/images/generations") | ("POST", "/images/generations") => {
             images_generations(st, &raw)
         }
         ("POST", "/v1/embeddings") | ("POST", "/embeddings") => embeddings(st, &raw),
+        ("POST", "/v1/tokens/count") | ("POST", "/tokens/count") => tokens_count(st, &raw),
+        ("GET", "/v1/balance") | ("GET", "/balance") => balance(st),
         ("GET", "") | ("GET", "/v1") => {
             json_reply(200, &json!({ "ok": true, "service": "gigagate" }))
         }

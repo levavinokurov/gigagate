@@ -613,6 +613,26 @@ impl App {
         }
     }
 
+    /// Removes the key of a slot from the encrypted store (Delete in the key input screen).
+    fn delete_key(&mut self, which: usize) -> String {
+        let name = keystore::env_name(which);
+        if self.keys.get(which).is_none() {
+            return format!("Ключ {which} и так не задан.");
+        }
+        let previous = self.keys.get(which).map(String::from);
+        self.keys.set(which, None);
+        match keystore::save(&self.keys) {
+            Ok(()) => {
+                self.store_loaded = true;
+                format!("Ключ {which} ({name}) удалён из хранилища.")
+            }
+            Err(e) => {
+                self.keys.set(which, previous);
+                format!("Не удалось удалить {name}: {e}")
+            }
+        }
+    }
+
     fn read_log(&self) -> Vec<String> {
         let Ok(f) = File::open(&self.log) else {
             return vec!["(лог пуст: сервер ещё не запускался этой панелью)".to_string()];
@@ -766,6 +786,12 @@ fn handle_key(app: &mut App, k: KeyEvent) -> bool {
                 KeyCode::Esc => {
                     app.screen = Screen::Main;
                     app.message = "Ввод ключа отменён.".to_string();
+                    return false;
+                }
+                KeyCode::Delete => {
+                    let msg = app.delete_key(which);
+                    app.screen = Screen::Main;
+                    app.message = msg;
                     return false;
                 }
                 KeyCode::Tab => {
@@ -954,7 +980,7 @@ fn key_lines(app: &App, w: u16, which: usize, buf: &str) -> Vec<Line> {
     v.push(Line::plain(format!(" {}", "*".repeat(buf.chars().count()))));
     v.push(Line::plain(""));
     v.push(Line::dim(format!(
-        " Enter — сохранить · Tab — следующий ключ (1–{}) · Esc — отмена (A здесь — буква ключа)",
+        " Enter — сохранить · Tab — следующий ключ (1–{}) · Delete — удалить этот ключ · Esc — отмена",
         keystore::MAX_KEYS
     )));
     v
