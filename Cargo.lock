@@ -162,7 +162,7 @@ dependencies = [
 
 [[package]]
 name = "gigagate"
-version = "1.0.4"
+version = "1.0.5"
 dependencies = [
  "crossterm",
  "getrandom 0.2.17",

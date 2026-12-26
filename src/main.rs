@@ -252,21 +252,27 @@ impl State {
         &self,
         method: &str,
         path: &str,
-        body: Option<&Value>,
+        body: Option<Value>,
     ) -> Result<ureq::Response, (u16, String)> {
-        let _wait = upstream_wait();
         let url = format!("{}{}", self.cfg.api_url, path);
+        // Serialize once, then drop the tree: while waiting for GigaChat only the bytes stay in memory, and a big
+        // request is not kept twice (tree + serialized copy) for the whole upstream call.
+        let json: Option<Vec<u8>> =
+            body.map(|b| serde_json::to_vec(&b).unwrap_or_else(|_| b"{}".to_vec()));
+        let _wait = upstream_wait();
         let (mut renewed, mut fresh, mut busy) = (false, false, 0u32);
         loop {
             let token = self.token(std::mem::take(&mut fresh))?;
-            let req = self
+            let mut req = self
                 .http
                 .request(method, &url)
                 .set("Authorization", &format!("Bearer {token}"))
                 .set("Accept", "application/json");
-            // `&Value` serializes as is: no deep clone of the whole request (images included) on every call.
-            let r = match body {
-                Some(b) => req.send_json(b),
+            if json.is_some() {
+                req = req.set("Content-Type", "application/json");
+            }
+            let r = match &json {
+                Some(b) => req.send_bytes(b),
                 None => req.call(),
             };
             match r {
@@ -558,6 +564,29 @@ fn check_public_host(url: &str) -> Result<(), (u16, String)> {
 // ---------- OpenAI → GigaChat ----------
 
 /// Text of OpenAI content: a string, or the text parts of an array (pictures are left out).
+/// Text of OpenAI content, moved out of the value (no copy of large strings).
+fn text_of_owned(content: &mut Value) -> String {
+    match content {
+        Value::String(s) => std::mem::take(s),
+        Value::Array(parts) => {
+            let parts = std::mem::take(parts);
+            parts
+                .into_iter()
+                .filter_map(|mut p| match p.get("type").and_then(Value::as_str) {
+                    Some("text") | Some("input_text") => match p.get_mut("text") {
+                        Some(Value::String(s)) => Some(std::mem::take(s)),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+#[cfg(test)]
 fn text_of(content: &Value) -> String {
     match content {
         Value::String(s) => s.clone(),
@@ -575,21 +604,27 @@ fn text_of(content: &Value) -> String {
     }
 }
 
-/// Image URLs in OpenAI content: `image_url` (a string or `{ "url": … }`) and `input_image`.
-fn image_urls(content: &Value) -> Vec<String> {
-    let parts = match content {
-        Value::Array(p) => p,
-        _ => return Vec::new(),
+/// Image URLs in OpenAI content, moved out of the value.
+fn image_urls(content: &mut Value) -> Vec<String> {
+    let Value::Array(parts) = content else {
+        return Vec::new();
     };
+    let parts = std::mem::take(parts);
     parts
-        .iter()
-        .filter_map(|p| match p.get("type").and_then(Value::as_str) {
-            Some("image_url") => p.get("image_url").and_then(|u| {
-                u.as_str()
-                    .map(String::from)
-                    .or_else(|| u.get("url").and_then(Value::as_str).map(String::from))
-            }),
-            Some("input_image") => p.get("image_url").and_then(Value::as_str).map(String::from),
+        .into_iter()
+        .filter_map(|mut p| match p.get("type").and_then(Value::as_str) {
+            Some("image_url") => match p.get_mut("image_url") {
+                Some(Value::String(s)) => Some(std::mem::take(s)),
+                Some(u) => match u.get_mut("url") {
+                    Some(Value::String(s)) => Some(std::mem::take(s)),
+                    _ => None,
+                },
+                None => None,
+            },
+            Some("input_image") => match p.get_mut("image_url") {
+                Some(Value::String(s)) => Some(std::mem::take(s)),
+                _ => None,
+            },
             _ => None,
         })
         .collect()
@@ -676,8 +711,8 @@ fn args_object(args: &Value) -> Value {
 }
 
 /// A tool's result as GigaChat wants it: a JSON text.
-fn result_json(content: &Value) -> String {
-    let text = text_of(content);
+fn result_json(content: &mut Value) -> String {
+    let text = text_of_owned(content);
     match serde_json::from_str::<Value>(&text) {
         Ok(v) if v.is_object() || v.is_array() => text,
         _ => json!({ "result": text }).to_string(),
@@ -685,73 +720,96 @@ fn result_json(content: &Value) -> String {
 }
 
 /// The request for an OpenAI-compatible endpoint (api.aistudio.giga.chat): tools and messages go as they are.
-fn to_openai(req: &Value) -> Value {
-    let empty: Vec<Value> = Vec::new();
-    let msgs = req["messages"].as_array().unwrap_or(&empty);
+/// Consumes the request: strings are moved, not copied, so a large body does not double in memory.
+fn to_openai(mut req: Value) -> Value {
+    let model = req["model"]
+        .as_str()
+        .unwrap_or("GigaChat-2-Max")
+        .to_string();
+    let msgs_val = std::mem::take(&mut req["messages"]);
+    let msgs = match msgs_val {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    };
     let out: Vec<Value> = msgs
-        .iter()
-        .map(|m| {
-            let role = match m["role"].as_str().unwrap_or("user") {
-                "developer" => "system",
-                r => r,
+        .into_iter()
+        .map(|mut m| {
+            let Some(obj) = m.as_object_mut() else {
+                return json!({ "role": "user", "content": Value::Null });
             };
-            let mut o = json!({ "role": role });
-            o["content"] = if m["content"].is_null() || m["content"].is_string() {
-                m["content"].clone()
-            } else {
-                // Parts are joined; pictures are not passed (this endpoint takes none).
-                json!(text_of(&m["content"]))
-            };
-            for k in ["tool_calls", "tool_call_id", "name"] {
-                if !m[k].is_null() {
-                    o[k] = m[k].clone();
-                }
+            if obj.get("role").and_then(Value::as_str) == Some("developer") {
+                obj.insert("role".to_string(), json!("system"));
             }
-            o
+            let content = obj.entry("content").or_insert(Value::Null);
+            if !content.is_null() && !content.is_string() {
+                // Parts are joined; pictures are not passed (this endpoint takes none).
+                let text = text_of_owned(content);
+                *content = Value::String(text);
+            }
+            // Keep only the message fields OpenAI-compatible endpoints understand.
+            obj.retain(|k, _| {
+                matches!(
+                    k.as_str(),
+                    "role" | "content" | "tool_calls" | "tool_call_id" | "name"
+                )
+            });
+            m
         })
         .collect();
-    let mut body =
-        json!({ "model": req["model"].as_str().unwrap_or("GigaChat-2-Max"), "messages": out });
-    for k in [
-        "tools",
-        "tool_choice",
-        "top_p",
-        "repetition_penalty",
-        "presence_penalty",
-        "frequency_penalty",
-        "stop",
-        "response_format",
-        "stream_options",
-        "seed",
-    ] {
-        if !req[k].is_null() {
-            body[k] = req[k].clone();
-        }
-    }
-    if let Some(t) = req["temperature"].as_f64() {
+    let mut obj = match req {
+        Value::Object(o) => o,
+        _ => Map::new(),
+    };
+    // Top-level fields: the whitelist, plus model/messages/temperature/max_tokens/stream handled below.
+    let temperature = obj.get("temperature").and_then(Value::as_f64);
+    let max_tokens = obj
+        .get("max_completion_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("max_tokens").and_then(Value::as_u64));
+    let stream = obj.get("stream") == Some(&Value::Bool(true));
+    obj.retain(|k, _| {
+        matches!(
+            k.as_str(),
+            "tools"
+                | "tool_choice"
+                | "top_p"
+                | "repetition_penalty"
+                | "presence_penalty"
+                | "frequency_penalty"
+                | "stop"
+                | "response_format"
+                | "stream_options"
+                | "seed"
+        )
+    });
+    let mut body = Value::Object(obj);
+    body["model"] = json!(model);
+    body["messages"] = Value::Array(out);
+    if let Some(t) = temperature {
         body["temperature"] = json!(if t <= 0.0 { 0.01 } else { t.min(2.0) });
     }
-    if let Some(n) = req["max_completion_tokens"]
-        .as_u64()
-        .or(req["max_tokens"].as_u64())
-    {
+    if let Some(n) = max_tokens {
         body["max_tokens"] = json!(n);
     }
-    if req["stream"] == true {
+    if stream {
         body["stream"] = json!(true);
     }
     body
 }
 
-fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
+/// Consumes the request: text strings are moved into the translated request, not copied.
+fn to_giga(mut req: Value, st: Option<&State>) -> Result<Value, (u16, String)> {
     if st.map(|s| s.cfg.openai_compat).unwrap_or(false) {
         return Ok(to_openai(req));
     }
-    let empty: Vec<Value> = Vec::new();
-    let msgs = req["messages"].as_array().unwrap_or(&empty);
+    let msgs_val = std::mem::take(&mut req["messages"]);
+    let msgs: Vec<Value> = match msgs_val {
+        Value::Array(a) => a,
+        _ => Vec::new(),
+    };
     // Tool call id → its function's name (a tool's result names the function in GigaChat).
     let mut names: Map<String, Value> = Map::new();
-    for m in msgs {
+    for m in &msgs {
         for c in m["tool_calls"].as_array().into_iter().flatten() {
             if let (Some(id), Some(n)) = (c["id"].as_str(), c["function"]["name"].as_str()) {
                 names.insert(id.to_string(), Value::String(n.to_string()));
@@ -761,17 +819,22 @@ fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
     let mut system: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
     let mut used = vec![false; msgs.len()];
-    for (i, m) in msgs.iter().enumerate() {
-        if used[i] {
+    let mut msgs: Vec<Option<Value>> = msgs.into_iter().map(Some).collect();
+    for i in 0..msgs.len() {
+        if used[i] || msgs[i].is_none() {
             continue;
         }
-        let role = m["role"].as_str().unwrap_or("user");
-        match role {
-            "system" | "developer" => system.push(text_of(&m["content"])),
+        let mut m = msgs[i].take().unwrap_or(Value::Null);
+        let role = m["role"].as_str().unwrap_or("user").to_string();
+        match role.as_str() {
+            "system" | "developer" => system.push(text_of_owned(&mut m["content"])),
             "assistant" => {
-                let text = text_of(&m["content"]);
-                let empty_calls: Vec<Value> = Vec::new();
-                let calls = m["tool_calls"].as_array().unwrap_or(&empty_calls);
+                let text = text_of_owned(&mut m["content"]);
+                let calls_val = std::mem::take(&mut m["tool_calls"]);
+                let calls = match calls_val {
+                    Value::Array(a) => a,
+                    _ => Vec::new(),
+                };
                 if calls.is_empty() {
                     out.push(json!({ "role": "assistant", "content": text }));
                     continue;
@@ -788,13 +851,24 @@ fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
                         a["functions_state_id"] = json!(s);
                     }
                     out.push(a);
-                    if let Some(j) = (i + 1..msgs.len()).find(|&j| {
+                    let found = (i + 1..msgs.len()).find(|&j| {
                         !used[j]
-                            && msgs[j]["role"] == "tool"
-                            && msgs[j]["tool_call_id"].as_str() == Some(id)
-                    }) {
+                            && msgs[j].is_some()
+                            && msgs[j]
+                                .as_ref()
+                                .map(|x| {
+                                    x["role"] == "tool" && x["tool_call_id"].as_str() == Some(id)
+                                })
+                                .unwrap_or(false)
+                    });
+                    if let Some(j) = found {
                         used[j] = true;
-                        out.push(json!({ "role": "function", "name": c["function"]["name"], "content": result_json(&msgs[j]["content"]) }));
+                        let content = msgs[j]
+                            .as_mut()
+                            .map(|x| result_json(&mut x["content"]))
+                            .unwrap_or_default();
+                        out.push(json!({ "role": "function", "name": c["function"]["name"], "content": content }));
+                        msgs[j] = None;
                     }
                 }
             }
@@ -806,13 +880,15 @@ fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
                         .and_then(Value::as_str)
                         .map(String::from)
                 });
-                out.push(json!({ "role": "function", "name": name.unwrap_or_default(), "content": result_json(&m["content"]) }));
+                let content = result_json(&mut m["content"]);
+                out.push(json!({ "role": "function", "name": name.unwrap_or_default(), "content": content }));
             }
             _ => {
-                let mut msg = json!({ "role": "user", "content": text_of(&m["content"]) });
+                let text = text_of_owned(&mut m["content"]);
+                let urls = image_urls(&mut m["content"]);
+                let mut msg = json!({ "role": "user", "content": text });
                 // Pictures go to GigaChat as uploaded files, named in `attachments`.
                 if let Some(st) = st {
-                    let urls = image_urls(&m["content"]);
                     if !urls.is_empty() {
                         let mut ids = Vec::new();
                         for u in urls {
@@ -1333,11 +1409,12 @@ fn model_one(st: &Arc<State>, id: &str) -> Reply {
 }
 
 /// POST /v1/tokens/count: GigaChat counts the tokens of the given texts (OpenAI has no such endpoint).
-fn tokens_count(st: &Arc<State>, body: &[u8]) -> Reply {
-    let req: Value = match serde_json::from_slice(body) {
+fn tokens_count(st: &Arc<State>, body: Vec<u8>) -> Reply {
+    let mut req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return error_reply(400, &format!("Тело запроса — не JSON: {e}")),
     };
+    drop(body);
     if !req.is_object() {
         return error_reply(400, "Тело запроса должно быть JSON-объектом");
     }
@@ -1345,11 +1422,15 @@ fn tokens_count(st: &Arc<State>, body: &[u8]) -> Reply {
         return error_reply(400, "Нужно поле input");
     }
     let _turn = Turn::take(st);
-    let giga = json!({
-        "model": req["model"].as_str().unwrap_or("GigaChat-2-Max"),
-        "input": req["input"],
-    });
-    match st.call("POST", "/tokens/count", Some(&giga)) {
+    let model = req["model"]
+        .as_str()
+        .unwrap_or("GigaChat-2-Max")
+        .to_string();
+    // The input is moved, not cloned; the rest of the request is dropped right away.
+    let input = std::mem::take(&mut req["input"]);
+    drop(req);
+    let giga = json!({ "model": model, "input": input });
+    match st.call("POST", "/tokens/count", Some(giga)) {
         Ok(r) => match r.into_json::<Value>() {
             Ok(mut v) => {
                 // GigaChat answers with an array of per-text objects; add the OpenAI-ish object field to each.
@@ -1382,15 +1463,17 @@ fn balance(st: &Arc<State>) -> Reply {
     }
 }
 
-fn chat(st: &Arc<State>, body: &[u8]) -> Reply {
-    let req: Value = match serde_json::from_slice(body) {
+fn chat(st: &Arc<State>, body: Vec<u8>) -> Reply {
+    let req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return error_reply(400, &format!("Тело запроса — не JSON: {e}")),
     };
+    // The raw body is no longer needed once parsed: free it before the translation (a big request is not kept twice).
+    drop(body);
     // The turn is taken before the request is built: uploading pictures is also a call to GigaChat and has to respect
     // the same one-at-a-time limit as chat requests.
     let turn = Turn::take(st);
-    let giga = match to_giga(&req, Some(st)) {
+    let giga = match to_giga(req, Some(st)) {
         Ok(v) => v,
         Err((code, msg)) => return error_reply(code, &msg),
     };
@@ -1405,11 +1488,12 @@ fn chat(st: &Arc<State>, body: &[u8]) -> Reply {
         let s = giga.to_string();
         eprintln!("→ GigaChat: {}", truncate_chars(&s, 4000));
     }
-    let resp = match st.call("POST", "/chat/completions", Some(&giga)) {
+    let streaming = giga["stream"] == true;
+    let resp = match st.call("POST", "/chat/completions", Some(giga)) {
         Ok(r) => r,
         Err((code, msg)) => return error_reply(code, &msg),
     };
-    if giga["stream"] == true {
+    if streaming {
         let stream = Stream {
             up: BufReader::new(resp.into_reader()),
             out: Vec::new(),
@@ -1564,11 +1648,12 @@ impl Read for ImageJson {
 }
 
 /// POST /v1/images/generations: OpenAI-style image generation backed by GigaChat's built-in image tool.
-fn images_generations(st: &Arc<State>, body: &[u8]) -> Reply {
-    let req: Value = match serde_json::from_slice(body) {
+fn images_generations(st: &Arc<State>, body: Vec<u8>) -> Reply {
+    let req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return error_reply(400, &format!("Тело запроса — не JSON: {e}")),
     };
+    drop(body);
     let prompt = req["prompt"].as_str().unwrap_or("").trim().to_string();
     if prompt.is_empty() {
         return error_reply(400, "Нужно непустое поле prompt");
@@ -1583,6 +1668,7 @@ fn images_generations(st: &Arc<State>, body: &[u8]) -> Reply {
         .as_str()
         .unwrap_or("GigaChat-2-Max")
         .to_string();
+    drop(req);
     let turn = Turn::take(st);
     let mut giga = json!({
         "model": model,
@@ -1596,7 +1682,7 @@ fn images_generations(st: &Arc<State>, body: &[u8]) -> Reply {
         // GigaChat v1: встроенная функция text2image вызывается при function_call=auto.
         giga["function_call"] = json!("auto");
     }
-    let resp = match st.call("POST", "/chat/completions", Some(&giga)) {
+    let resp = match st.call("POST", "/chat/completions", Some(giga)) {
         Ok(r) => r,
         Err((code, msg)) => return error_reply(code, &msg),
     };
@@ -1640,11 +1726,12 @@ fn images_generations(st: &Arc<State>, body: &[u8]) -> Reply {
 }
 
 /// POST /v1/embeddings: passed through to GigaChat's /embeddings (the answer is already OpenAI-shaped).
-fn embeddings(st: &Arc<State>, body: &[u8]) -> Reply {
-    let req: Value = match serde_json::from_slice(body) {
+fn embeddings(st: &Arc<State>, body: Vec<u8>) -> Reply {
+    let mut req: Value = match serde_json::from_slice(&body) {
         Ok(v) => v,
         Err(e) => return error_reply(400, &format!("Тело запроса — не JSON: {e}")),
     };
+    drop(body);
     if !req.is_object() {
         return error_reply(400, "Тело запроса должно быть JSON-объектом");
     }
@@ -1652,11 +1739,11 @@ fn embeddings(st: &Arc<State>, body: &[u8]) -> Reply {
         return error_reply(400, "Нужно поле input");
     }
     let _turn = Turn::take(st);
-    let giga = json!({
-        "model": req["model"].as_str().unwrap_or("Embeddings"),
-        "input": req["input"],
-    });
-    match st.call("POST", "/embeddings", Some(&giga)) {
+    let model = req["model"].as_str().unwrap_or("Embeddings").to_string();
+    let input = std::mem::take(&mut req["input"]);
+    drop(req);
+    let giga = json!({ "model": model, "input": input });
+    match st.call("POST", "/embeddings", Some(giga)) {
         Ok(r) => match r.into_json::<Value>() {
             Ok(mut v) => {
                 if let Some(o) = v.as_object_mut() {
@@ -1690,8 +1777,10 @@ fn trim_working_set() {
 #[cfg(not(windows))]
 fn trim_working_set() {}
 
-/// How big a request body is accepted (bytes); anything larger is refused instead of read into memory.
-const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
+/// How big a request body is accepted (bytes). GigaChat itself refuses chat bodies from ~10 MB ("Тело запроса
+/// слишком большое") and times out around 5 MB, so 16 MB leaves room for base64 pictures (a 12 MB body is ~9 MB
+/// of image) while keeping the peak memory of the server bounded (~60–90 MB instead of ~390 MB at 64 MB).
+const MAX_BODY_BYTES: u64 = 16 * 1024 * 1024;
 
 fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
     let t = Instant::now();
@@ -1722,7 +1811,8 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
     // One byte over the limit is read to tell "exactly at the limit" from "over it".
     // Pre-sized from Content-Length: a large body is not reallocated while it is read.
     let cap = rq.body_length().unwrap_or(0).min(MAX_BODY_BYTES as usize);
-    let mut raw = Vec::with_capacity(cap);
+    // +1 covers the "one byte over the limit" read, so the buffer never has to grow (a grow doubles the size).
+    let mut raw = Vec::with_capacity(cap + 1);
     let _ = rq
         .as_reader()
         .take(MAX_BODY_BYTES + 1)
@@ -1742,12 +1832,12 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
             let id = p.rsplit('/').next().unwrap_or("");
             model_one(st, id)
         }
-        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => chat(st, &raw),
+        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => chat(st, raw),
         ("POST", "/v1/images/generations") | ("POST", "/images/generations") => {
-            images_generations(st, &raw)
+            images_generations(st, raw)
         }
-        ("POST", "/v1/embeddings") | ("POST", "/embeddings") => embeddings(st, &raw),
-        ("POST", "/v1/tokens/count") | ("POST", "/tokens/count") => tokens_count(st, &raw),
+        ("POST", "/v1/embeddings") | ("POST", "/embeddings") => embeddings(st, raw),
+        ("POST", "/v1/tokens/count") | ("POST", "/tokens/count") => tokens_count(st, raw),
         ("GET", "/v1/balance") | ("GET", "/balance") => balance(st),
         ("GET", "") | ("GET", "/v1") => {
             json_reply(200, &json!({ "ok": true, "service": "gigagate" }))
@@ -1755,9 +1845,6 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
         ("GET", "/healthz") | ("GET", "/health") => json_reply(200, &json!({ "ok": true })),
         _ => error_reply(404, &format!("Нет такого адреса: {method} {path}")),
     };
-    // The body is no longer needed once the reply is built (a streamed reply owns its own data): free it before
-    // sending, so a big request does not sit in memory for the whole stream.
-    drop(raw);
     let code = reply.status_code().0;
     let _ = rq.respond(reply);
     let total = t.elapsed();
@@ -2051,7 +2138,7 @@ mod tests {
             "tools": [{ "type": "function", "function": { "name": "weather", "description": "Погода", "parameters": { "type": "object", "properties": { "city": { "type": "string" } } } } }],
             "tool_choice": "auto"
         });
-        let g = to_giga(&req, None).unwrap();
+        let g = to_giga(req.clone(), None).unwrap();
         let m = g["messages"].as_array().unwrap();
         assert_eq!(m[0], json!({ "role": "system", "content": "Ты помощник." }));
         assert_eq!(m[1], json!({ "role": "user", "content": "Погода?" }));
@@ -2086,15 +2173,18 @@ mod tests {
         let base = json!({ "messages": [], "tools": [{ "type": "function", "function": { "name": "f" } }] });
         let mut none = base.clone();
         none["tool_choice"] = json!("none");
-        assert!(to_giga(&none, None).unwrap().get("functions").is_none());
+        assert!(to_giga(none.clone(), None)
+            .unwrap()
+            .get("functions")
+            .is_none());
         let mut named = base.clone();
         named["tool_choice"] = json!({ "type": "function", "function": { "name": "f" } });
         assert_eq!(
-            to_giga(&named, None).unwrap()["function_call"],
+            to_giga(named.clone(), None).unwrap()["function_call"],
             json!({ "name": "f" })
         );
         assert_eq!(
-            to_giga(&base, None).unwrap()["functions"][0]["parameters"],
+            to_giga(base.clone(), None).unwrap()["functions"][0]["parameters"],
             json!({ "type": "object", "properties": {} })
         );
     }
@@ -2110,7 +2200,7 @@ mod tests {
             { "type": "image_url", "image_url": "https://x/y.jpg" }
         ]);
         assert_eq!(
-            image_urls(&content),
+            image_urls(&mut content.clone()),
             vec![
                 "data:image/png;base64,AAAA".to_string(),
                 "https://x/y.jpg".to_string()
@@ -2158,7 +2248,7 @@ mod tests {
             "tools": [{ "type": "function", "function": { "name": "f", "parameters": { "type": "object", "properties": {} } } }],
             "tool_choice": "auto"
         });
-        let g = to_openai(&req);
+        let g = to_openai(req.clone());
         assert_eq!(g["tools"][0]["function"]["name"], "f");
         assert_eq!(g["tool_choice"], "auto");
         assert!(g["functions"].is_null());
@@ -2367,7 +2457,7 @@ mod tests {
             "stream_options": { "include_usage": true }, "presence_penalty": 0.5,
             "frequency_penalty": -0.5, "seed": 7
         });
-        let g = to_openai(&req);
+        let g = to_openai(req.clone());
         assert_eq!(g["stop"], json!(["x"]));
         assert_eq!(g["response_format"]["type"], "json_object");
         assert_eq!(g["stream_options"]["include_usage"], true);
