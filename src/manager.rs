@@ -736,9 +736,11 @@ fn handle_key(app: &mut App, k: KeyEvent) -> bool {
             match key {
                 KeyCode::Up | KeyCode::Char('w') | KeyCode::Char('k') => sc = sc.saturating_sub(1),
                 KeyCode::Down | KeyCode::Char('s') | KeyCode::Char('j') => sc = (sc + 1).min(max),
-                KeyCode::PageUp | KeyCode::Char('a') => sc = sc.saturating_sub(page),
+                KeyCode::PageUp => sc = sc.saturating_sub(page),
                 KeyCode::PageDown | KeyCode::Char('d') => sc = (sc + page).min(max),
-                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Backspace => {
+                // A goes back like Esc everywhere (the main menu promises "A or Esc — back");
+                // page-up stays on PgUp.
+                KeyCode::Esc | KeyCode::Char('a') | KeyCode::Char('q') | KeyCode::Backspace => {
                     app.screen = Screen::Main;
                     return false;
                 }
@@ -912,7 +914,7 @@ fn log_lines(app: &App, w: u16, h: u16, scroll: usize) -> Vec<Line> {
     }
     v.push(Line::plain(sep(w)));
     v.push(Line::dim(format!(
-        " {} строк · W/S или ↑/↓ — прокрутка · A/D или PgUp/PgDn — страница · Esc — назад",
+        " {} строк · W/S или ↑/↓ — прокрутка · PgUp/PgDn — страница · A или Esc — назад",
         all.len()
     )));
     v
@@ -936,7 +938,7 @@ fn key_lines(app: &App, w: u16, which: usize, buf: &str) -> Vec<Line> {
     v.push(Line::plain(format!(" {}", "*".repeat(buf.chars().count()))));
     v.push(Line::plain(""));
     v.push(Line::dim(
-        " Enter — сохранить · Tab — другой ключ · Esc — отмена",
+        " Enter — сохранить · Tab — другой ключ · Esc — отмена (A здесь — буква ключа)",
     ));
     v
 }
