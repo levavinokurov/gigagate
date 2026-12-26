@@ -467,6 +467,40 @@ fn base64_decode(s: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+/// Standard base64 with padding.
+fn base64_encode(data: &[u8]) -> String {
+    let mut out = Vec::with_capacity(data.len().div_ceil(3) * 4);
+    base64_encode_into(&data[..data.len() / 3 * 3], &mut out);
+    let rem = &data[data.len() / 3 * 3..];
+    if rem.len() == 1 {
+        let n = (rem[0] as u32) << 16;
+        out.push(B64[(n >> 18) as usize & 63]);
+        out.push(B64[(n >> 12) as usize & 63]);
+        out.extend_from_slice(b"==");
+    } else if rem.len() == 2 {
+        let n = ((rem[0] as u32) << 16) | ((rem[1] as u32) << 8);
+        out.push(B64[(n >> 18) as usize & 63]);
+        out.push(B64[(n >> 12) as usize & 63]);
+        out.push(B64[(n >> 6) as usize & 63]);
+        out.push(b'=');
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
+/// Encodes a slice whose length is a multiple of 3 (no padding needed).
+fn base64_encode_into(data: &[u8], out: &mut Vec<u8>) {
+    let (chunks, _) = data.as_chunks::<3>();
+    for c in chunks {
+        let n = ((c[0] as u32) << 16) | ((c[1] as u32) << 8) | c[2] as u32;
+        out.push(B64[(n >> 18) as usize & 63]);
+        out.push(B64[(n >> 12) as usize & 63]);
+        out.push(B64[(n >> 6) as usize & 63]);
+        out.push(B64[n as usize & 63]);
+    }
+}
+
 /// `call_<uuid>`: the functions_state_id that GigaChat gave the call.
 fn state_of(id: &str) -> Option<&str> {
     let s = id.strip_prefix("call_")?;
@@ -1117,6 +1151,232 @@ fn chat(st: &Arc<State>, body: &[u8]) -> Reply {
     }
 }
 
+// ---------- картинки и эмбеддинги ----------
+
+/// The file id from GigaChat's `<img src="file_id" fuse="true"/>` in the answer text.
+fn extract_img_id(content: &str) -> Option<String> {
+    let start = content.find("<img")?;
+    let rest = &content[start..];
+    let src = rest.find("src=")?;
+    let rest = &rest[src + 4..];
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let rest = &rest[1..];
+    let end = rest.find(quote)?;
+    let id = rest[..end].trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// The id of the generated image in a GigaChat chat answer: v2 puts it in `message.files`,
+/// v1 in `<img src="...">` inside `message.content`.
+fn image_file_id(v: &Value) -> Option<String> {
+    let msg = &v["choices"][0]["message"];
+    if let Some(files) = msg["files"].as_array() {
+        for f in files {
+            let is_image = f["target"].as_str() == Some("image")
+                || f["mime"]
+                    .as_str()
+                    .map(|m| m.starts_with("image/"))
+                    .unwrap_or(false);
+            if is_image {
+                if let Some(id) = f["id"].as_str() {
+                    return Some(id.to_string());
+                }
+            }
+        }
+    }
+    msg["content"].as_str().and_then(extract_img_id)
+}
+
+/// Downloads a file from GigaChat's storage: GET first (v2), POST as the v1 docs say.
+fn download_file(st: &State, id: &str) -> Result<ureq::Response, (u16, String)> {
+    let path = format!("/files/{id}/content");
+    match st.call("GET", &path, None) {
+        Ok(r) => Ok(r),
+        Err((code, _)) if code == 404 || code == 405 => st.call("POST", &path, None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Streams `{"created":N,"data":[{"b64_json":"..."}]}`: the image is base64-encoded in 3 KiB pieces
+/// straight into the response, so the whole picture (and its base64 copy) never sits in memory.
+struct ImageJson {
+    head: Vec<u8>,
+    head_at: usize,
+    up: BufReader<Box<dyn Read + Send + Sync>>,
+    carry: [u8; 2],
+    carry_len: usize,
+    out: Vec<u8>,
+    out_at: usize,
+    tail: &'static [u8],
+    tail_at: usize,
+    done: bool,
+    _turn: Option<Turn>,
+}
+
+impl Read for ImageJson {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.head_at < self.head.len() {
+                let n = (self.head.len() - self.head_at).min(buf.len());
+                buf[..n].copy_from_slice(&self.head[self.head_at..self.head_at + n]);
+                self.head_at += n;
+                return Ok(n);
+            }
+            if self.out_at < self.out.len() {
+                let n = (self.out.len() - self.out_at).min(buf.len());
+                buf[..n].copy_from_slice(&self.out[self.out_at..self.out_at + n]);
+                self.out_at += n;
+                return Ok(n);
+            }
+            if self.done {
+                if self.tail_at < self.tail.len() {
+                    let n = (self.tail.len() - self.tail_at).min(buf.len());
+                    buf[..n].copy_from_slice(&self.tail[self.tail_at..self.tail_at + n]);
+                    self.tail_at += n;
+                    return Ok(n);
+                }
+                return Ok(0);
+            }
+            let mut tmp = [0u8; 3 * 1024 + 2];
+            tmp[..self.carry_len].copy_from_slice(&self.carry[..self.carry_len]);
+            let n = self.up.read(&mut tmp[self.carry_len..])?;
+            self.out.clear();
+            self.out_at = 0;
+            if n == 0 {
+                if self.carry_len > 0 {
+                    let s = base64_encode(&self.carry[..self.carry_len]);
+                    self.out.extend_from_slice(s.as_bytes());
+                }
+                self.carry_len = 0;
+                self.done = true;
+                continue;
+            }
+            let filled = self.carry_len + n;
+            let full = filled / 3 * 3;
+            base64_encode_into(&tmp[..full], &mut self.out);
+            self.carry_len = filled - full;
+            self.carry[..self.carry_len].copy_from_slice(&tmp[full..filled]);
+        }
+    }
+}
+
+/// POST /v1/images/generations: OpenAI-style image generation backed by GigaChat's built-in image tool.
+fn images_generations(st: &Arc<State>, body: &[u8]) -> Reply {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return error_reply(400, &format!("Тело запроса — не JSON: {e}")),
+    };
+    let prompt = req["prompt"].as_str().unwrap_or("").trim().to_string();
+    if prompt.is_empty() {
+        return error_reply(400, "Нужно непустое поле prompt");
+    }
+    if req["n"].as_u64().unwrap_or(1) != 1 {
+        return error_reply(400, "Поддерживается только n=1");
+    }
+    if req["response_format"].as_str().unwrap_or("b64_json") != "b64_json" {
+        return error_reply(400, "Поддерживается только response_format=b64_json");
+    }
+    let model = req["model"].as_str().unwrap_or("GigaChat").to_string();
+    let turn = Turn::take(st);
+    let mut giga = json!({
+        "model": model,
+        "messages": [{ "role": "user", "content": prompt }],
+    });
+    if st.cfg.openai_compat {
+        // GigaChat v2 / OpenAI-совместимый эндпоинт: встроенный инструмент image_generation.
+        giga["tools"] = json!([{ "type": "image_generation" }]);
+        giga["tool_choice"] = json!("required");
+    } else {
+        // GigaChat v1: встроенная функция text2image вызывается при function_call=auto.
+        giga["function_call"] = json!("auto");
+    }
+    let resp = match st.call("POST", "/chat/completions", Some(&giga)) {
+        Ok(r) => r,
+        Err((code, msg)) => return error_reply(code, &msg),
+    };
+    let v: Value = match resp.into_json() {
+        Ok(v) => v,
+        Err(e) => return error_reply(502, &format!("GigaChat: непонятный ответ: {e}")),
+    };
+    let Some(id) = image_file_id(&v) else {
+        return error_reply(502, "GigaChat не вернул картинку (в ответе нет файла)");
+    };
+    let file = match download_file(st, &id) {
+        Ok(r) => r,
+        Err((code, msg)) => return error_reply(code, &msg),
+    };
+    let head = format!(
+        "{{\"created\":{},\"data\":[{{\"b64_json\":\"",
+        now_ms() / 1000
+    );
+    let stream = ImageJson {
+        head: head.into_bytes(),
+        head_at: 0,
+        up: BufReader::new(file.into_reader()),
+        carry: [0; 2],
+        carry_len: 0,
+        out: Vec::new(),
+        out_at: 0,
+        tail: b"\"}]}",
+        tail_at: 0,
+        done: false,
+        _turn: Some(turn),
+    };
+    tiny_http::Response::new(
+        tiny_http::StatusCode(200),
+        vec![header("Content-Type", "application/json; charset=utf-8")],
+        Box::new(stream) as Box<dyn Read + Send>,
+        None,
+        None,
+    )
+}
+
+/// POST /v1/embeddings: passed through to GigaChat's /embeddings (the answer is already OpenAI-shaped).
+fn embeddings(st: &Arc<State>, body: &[u8]) -> Reply {
+    let req: Value = match serde_json::from_slice(body) {
+        Ok(v) => v,
+        Err(e) => return error_reply(400, &format!("Тело запроса — не JSON: {e}")),
+    };
+    if req["input"].is_null() {
+        return error_reply(400, "Нужно поле input");
+    }
+    let _turn = Turn::take(st);
+    let giga = json!({
+        "model": req["model"].as_str().unwrap_or("Embeddings"),
+        "input": req["input"],
+    });
+    match st.call("POST", "/embeddings", Some(&giga)) {
+        Ok(r) => match r.into_json::<Value>() {
+            Ok(mut v) => {
+                if v["object"].is_null() {
+                    v["object"] = json!("list");
+                }
+                json_reply(200, &v)
+            }
+            Err(e) => error_reply(502, &format!("GigaChat: непонятный ответ: {e}")),
+        },
+        Err((code, msg)) => error_reply(code, &msg),
+    }
+}
+
+/// Returns as many pages as possible from the process working set (Windows), so idle memory stays low.
+#[cfg(windows)]
+fn trim_working_set() {
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(h: isize, min: usize, max: usize) -> i32;
+    }
+    unsafe {
+        SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_working_set() {}
+
 /// How big a request body is accepted (bytes); anything larger is refused instead of read into memory.
 const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -1148,6 +1408,10 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
     let reply = match (method.as_str(), path.as_str()) {
         ("GET", "/v1/models") | ("GET", "/models") => models(st),
         ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => chat(st, &raw),
+        ("POST", "/v1/images/generations") | ("POST", "/images/generations") => {
+            images_generations(st, &raw)
+        }
+        ("POST", "/v1/embeddings") | ("POST", "/embeddings") => embeddings(st, &raw),
         ("GET", "") | ("GET", "/v1") => {
             json_reply(200, &json!({ "ok": true, "service": "gigachat-openai" }))
         }
@@ -1157,6 +1421,7 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
     let code = reply.status_code().0;
     let _ = rq.respond(reply);
     eprintln!("{method} {path} → {code} ({} мс)", t.elapsed().as_millis());
+    trim_working_set();
 }
 
 fn main() {
@@ -1406,7 +1671,8 @@ fn run_server() {
         }
     }
     loop {
-        std::thread::park();
+        std::thread::sleep(Duration::from_secs(5));
+        trim_working_set();
     }
 }
 
@@ -1701,5 +1967,67 @@ mod tests {
         assert_eq!(g["presence_penalty"], 0.5);
         assert_eq!(g["frequency_penalty"], -0.5);
         assert_eq!(g["seed"], 7);
+    }
+
+    #[test]
+    fn base64_encode_roundtrip() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"hello"), "aGVsbG8=");
+        for len in 0..40 {
+            let data: Vec<u8> = (0..len).map(|i| (i * 37 + 11) as u8).collect();
+            assert_eq!(base64_decode(&base64_encode(&data)).unwrap(), data);
+        }
+    }
+
+    #[test]
+    fn image_id_is_found_in_both_formats() {
+        let v1 = json!({ "choices": [{ "message": {
+            "content": "Готово <img src=\"b28fbd4f-105a-43e0-ba5a-2faa80b1f43c\" fuse=\"true\"/> кот"
+        } }] });
+        assert_eq!(
+            image_file_id(&v1).as_deref(),
+            Some("b28fbd4f-105a-43e0-ba5a-2faa80b1f43c")
+        );
+        let v2 = json!({ "choices": [{ "message": {
+            "content": "",
+            "files": [
+                { "id": "doc-1", "mime": "application/pdf", "target": "doc" },
+                { "id": "img-1", "mime": "image/jpeg", "target": "image" }
+            ]
+        } }] });
+        assert_eq!(image_file_id(&v2).as_deref(), Some("img-1"));
+        let none = json!({ "choices": [{ "message": { "content": "просто текст" } }] });
+        assert_eq!(image_file_id(&none), None);
+        assert_eq!(extract_img_id("<img src='abc'/>").as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn image_json_streams_base64_in_pieces() {
+        // 5000 bytes is not a multiple of 3: the tail must be padded correctly across chunk borders.
+        let data: Vec<u8> = (0..5000).map(|i| (i * 13 + 7) as u8).collect();
+        let mut s = ImageJson {
+            head: b"{\"created\":1,\"data\":[{\"b64_json\":\"".to_vec(),
+            head_at: 0,
+            up: BufReader::new(
+                Box::new(std::io::Cursor::new(data.clone())) as Box<dyn Read + Send + Sync>
+            ),
+            carry: [0; 2],
+            carry_len: 0,
+            out: Vec::new(),
+            out_at: 0,
+            tail: b"\"}]}",
+            tail_at: 0,
+            done: false,
+            _turn: None,
+        };
+        let mut text = String::new();
+        s.read_to_string(&mut text).unwrap();
+        let v: Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["created"], 1);
+        let b64 = v["data"][0]["b64_json"].as_str().unwrap();
+        assert_eq!(base64_decode(b64).unwrap(), data);
     }
 }
