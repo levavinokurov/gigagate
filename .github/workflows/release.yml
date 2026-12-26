@@ -26,14 +26,16 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force package | Out-Null
-          Copy-Item target/release/gigachat-openai.exe package/
+          Copy-Item target/release/gigagate.exe package/
           Copy-Item "СТАРТ.bat" package/
           Copy-Item install-autostart.ps1 package/
           Copy-Item uninstall-autostart.ps1 package/
           Copy-Item README.md package/
-          Compress-Archive -Path package/* -DestinationPath "gigachat-openai-${{ github.ref_name }}-windows.zip"
+          Copy-Item "ЗАПУСК.md" package/
+          Copy-Item LICENSE package/
+          Compress-Archive -Path package/* -DestinationPath "gigagate-${{ github.ref_name }}-windows.zip"
 
       - name: Upload release asset
         uses: softprops/action-gh-release@v2
         with:
-          files: gigachat-openai-${{ github.ref_name }}-windows.zip
+          files: gigagate-${{ github.ref_name }}-windows.zip

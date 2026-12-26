@@ -1,8 +1,8 @@
 [package]
-name = "gigachat-openai"
-version = "0.9.0"
+name = "gigagate"
+version = "1.0.0"
 edition = "2021"
-description = "A local OpenAI-compatible server in front of the GigaChat API, with a terminal panel"
+description = "A tiny Windows gateway that makes the GigaChat API OpenAI-compatible: one exe, no Python/Docker, ~10 MB RAM"
 
 [dependencies]
 tiny_http = "0.12"

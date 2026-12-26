@@ -1,4 +1,4 @@
-// gigachat-openai: a local OpenAI-compatible server in front of the GigaChat API (Sber), so that programs that speak
+// gigagate: a local OpenAI-compatible server in front of the GigaChat API (Sber), so that programs that speak
 // OpenAI's chat format (DNR AI, OpenCode, …) can use GigaChat.
 //
 //   GET  /v1/models              — GigaChat's list of models, as OpenAI gives it
@@ -1416,7 +1416,7 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
         }
         ("POST", "/v1/embeddings") | ("POST", "/embeddings") => embeddings(st, &raw),
         ("GET", "") | ("GET", "/v1") => {
-            json_reply(200, &json!({ "ok": true, "service": "gigachat-openai" }))
+            json_reply(200, &json!({ "ok": true, "service": "gigagate" }))
         }
         ("GET", "/healthz") | ("GET", "/health") => json_reply(200, &json!({ "ok": true })),
         _ => error_reply(404, &format!("Нет такого адреса: {method} {path}")),
@@ -1431,7 +1431,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     manager::set_utf8_console();
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("gigachat-openai {}", env!("CARGO_PKG_VERSION"));
+        println!("gigagate {}", env!("CARGO_PKG_VERSION"));
         return;
     }
     if args.iter().any(|a| a == "--help" || a == "-h") {
@@ -1456,21 +1456,21 @@ fn main() {
 fn print_help() {
     println!(
         concat!(
-            "gigachat-openai {}\n",
+            "gigagate {}\n",
             "Локальный OpenAI-совместимый сервер перед GigaChat API и панель управления.\n\n",
             "Запуск без аргументов открывает панель.\n\n",
             "Использование:\n",
-            "  gigachat-openai              панель управления\n",
-            "  gigachat-openai --server     сервер без панели (для автозапуска)\n",
-            "  gigachat-openai --status     статус и выход\n",
-            "  gigachat-openai --start      запустить сервер и выйти\n",
-            "  gigachat-openai --stop       остановить сервер и выйти\n",
-            "  gigachat-openai --restart    перезапустить сервер и выйти\n",
-            "  gigachat-openai --migrate    перенести ключи в зашифрованное хранилище\n",
-            "  gigachat-openai --autostart-on   включить автозапуск и выйти\n",
-            "  gigachat-openai --autostart-off  выключить автозапуск и выйти\n",
-            "  gigachat-openai --version    версия\n",
-            "  gigachat-openai --help       эта справка\n\n",
+            "  gigagate              панель управления\n",
+            "  gigagate --server     сервер без панели (для автозапуска)\n",
+            "  gigagate --status     статус и выход\n",
+            "  gigagate --start      запустить сервер и выйти\n",
+            "  gigagate --stop       остановить сервер и выйти\n",
+            "  gigagate --restart    перезапустить сервер и выйти\n",
+            "  gigagate --migrate    перенести ключи в зашифрованное хранилище\n",
+            "  gigagate --autostart-on   включить автозапуск и выйти\n",
+            "  gigagate --autostart-off  выключить автозапуск и выйти\n",
+            "  gigagate --version    версия\n",
+            "  gigagate --help       эта справка\n\n",
             "Настройки (переменные окружения):\n",
             "  GIGACHAT_AUTH_KEY     ключ GigaChat (запасной вариант)\n",
             "  GIGACHAT_AUTH_KEY_2   второй ключ, порт GIGACHAT_PORT_2\n",
@@ -1515,7 +1515,7 @@ fn run_server() {
     }
     if auth_key.is_empty() && auth_key_2.is_empty() {
         eprintln!(
-            "Нет ключа: задайте его в панели (gigachat-openai без аргументов) или в переменных GIGACHAT_AUTH_KEY / GIGACHAT_AUTH_KEY_2."
+            "Нет ключа: задайте его в панели (gigagate без аргументов) или в переменных GIGACHAT_AUTH_KEY / GIGACHAT_AUTH_KEY_2."
         );
         std::process::exit(2);
     }
@@ -1642,7 +1642,7 @@ fn run_server() {
         };
         started += 1;
         eprintln!(
-            "gigachat-openai ({label}): http://{addr}/v1 (GigaChat, {}{ca_note})",
+            "gigagate ({label}): http://{addr}/v1 (GigaChat, {}{ca_note})",
             cfg.scope
         );
         let st = Arc::new(State {
@@ -1661,7 +1661,7 @@ fn run_server() {
         eprintln!("Ни один порт не удалось занять — выйти.");
         std::process::exit(1);
     }
-    // The panel finds the server through this PID file: killing every gigachat-openai.exe would kill the panel too,
+    // The panel finds the server through this PID file: killing every gigagate.exe would kill the panel too,
     // because the panel and the server are now the same program.
     if let Ok(exe) = std::env::current_exe() {
         if let Some(dir) = exe.parent() {

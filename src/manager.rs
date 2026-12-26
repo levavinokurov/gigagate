@@ -1,4 +1,4 @@
-// The terminal panel of gigachat-openai. It is built into the same executable: run it without arguments to open
+// The terminal panel of gigagate. It is built into the same executable: run it without arguments to open
 // the panel, or with --server to start the server in the background (autostart, and the panel itself).
 //
 // Everything is done with a menu (arrows/WASD + Enter); there is no command syntax to remember.
@@ -215,7 +215,7 @@ fn make_app(root: PathBuf, exe: PathBuf, log: PathBuf) -> App {
 }
 
 const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
-const RUN_NAME: &str = "gigachat-openai";
+const RUN_NAME: &str = "gigagate";
 
 fn autostart_enabled() -> bool {
     matches!(
@@ -318,7 +318,7 @@ fn print_status(root: &Path, exe: &Path, log: &Path) {
         .as_ref()
         .and_then(|k| k.key2.clone())
         .or_else(|| env_key(keystore::KEY2));
-    println!("gigachat-openai {}", env!("CARGO_PKG_VERSION"));
+    println!("gigagate {}", env!("CARGO_PKG_VERSION"));
     println!("Проект: {}", root.display());
     println!("Программа: {}", exe.display());
     println!("Порт 8790: {}", dot(health(PORT_1)));
@@ -822,7 +822,7 @@ fn draw(app: &App, out: &mut impl Write) -> io::Result<()> {
 fn main_lines(app: &App, w: u16) -> Vec<Line> {
     let mut v = Vec::new();
     v.push(Line::title(format!(
-        " gigachat-openai · панель управления {}",
+        " gigagate · панель управления {}",
         env!("CARGO_PKG_VERSION")
     )));
     v.push(Line::plain(format!(" Проект: {}", app.root.display())));

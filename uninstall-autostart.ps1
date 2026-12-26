@@ -1,9 +1,9 @@
-# Removes the gigachat-openai autostart entry (and optionally the second key).
+# Removes the gigagate autostart entry (and optionally the second key).
 # Usage: .\uninstall-autostart.ps1 [-RemoveKey2]
 param([switch]$RemoveKey2)
 
 $path = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
-$name = 'gigachat-openai'
+$name = 'gigagate'
 
 if (Get-ItemProperty -Path $path -Name $name -ErrorAction SilentlyContinue) {
     Remove-ItemProperty -Path $path -Name $name

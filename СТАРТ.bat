@@ -2,11 +2,12 @@
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-title gigachat-openai — панель управления
+title gigagate — панель управления
 
-set "EXE=%~dp0gigachat-openai.exe"
-if not exist "%EXE%" set "EXE=target\release\gigachat-openai.exe"
-if not exist "%EXE%" set "EXE=target\debug\gigachat-openai.exe"
+set "EXE=%~dp0gigagate.exe"
+if not exist "%EXE%" set "EXE=%~dp0dist\gigagate.exe"
+if not exist "%EXE%" set "EXE=%~dp0target\release\gigagate.exe"
+if not exist "%EXE%" set "EXE=%~dp0target\debug\gigagate.exe"
 
 if exist "%EXE%" (
     "%EXE%" %*
@@ -19,4 +20,4 @@ echo.
 echo Соберите её командой:
 echo     cargo build --release
 echo.
-pause
+pause

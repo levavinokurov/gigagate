@@ -1,6 +1,6 @@
 //! Encrypted storage for the GigaChat authorization keys.
 //!
-//! The keys are kept in a DPAPI-protected file under `%LOCALAPPDATA%\gigachat-openai\keys.dat`.
+//! The keys are kept in a DPAPI-protected file under `%LOCALAPPDATA%\gigagate\keys.dat`.
 //! DPAPI ties the encryption to the current Windows user: the file cannot be read from another
 //! account or machine, and it is not plain text (unlike a value in the user environment variables).
 //!
@@ -30,10 +30,10 @@ impl Keys {
     }
 }
 
-/// `%LOCALAPPDATA%\gigachat-openai\keys.dat` (or `%APPDATA%` if LOCALAPPDATA is not set).
+/// `%LOCALAPPDATA%\gigagate\keys.dat` (or `%APPDATA%` if LOCALAPPDATA is not set).
 pub fn path() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA").or_else(|| std::env::var_os("APPDATA"))?;
-    Some(PathBuf::from(base).join("gigachat-openai").join("keys.dat"))
+    Some(PathBuf::from(base).join("gigagate").join("keys.dat"))
 }
 
 /// Reads and decrypts the store. `None` means there is no readable store (missing, or it cannot be decrypted).
@@ -135,7 +135,7 @@ mod dpapi {
 
     const CRYPTPROTECT_UI_FORBIDDEN: u32 = 0x1;
     // Extra binding: another program of the same user cannot decrypt the blob without this value.
-    const ENTROPY: &[u8] = b"gigachat-openai/keys/v1";
+    const ENTROPY: &[u8] = b"gigagate/keys/v1";
 
     fn blob(data: &[u8]) -> DataBlob {
         DataBlob {
