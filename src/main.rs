@@ -32,8 +32,10 @@ mod keystore;
 mod manager;
 
 use serde_json::{json, Map, Value};
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
+use std::net::ToSocketAddrs;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -266,11 +268,10 @@ impl State {
                 base64_decode(b64).ok_or((400, "base64 картинки не читается".to_string()))?,
             )
         } else if url.starts_with("http://") || url.starts_with("https://") {
-            let resp = self
-                .http
-                .get(url)
-                .call()
-                .map_err(|e| upstream_error("картинка", e))?;
+            // SSRF guard: only public hosts; localhost and private networks are refused (an internal page must not be
+            // uploaded to GigaChat or read through an error message).
+            check_public_host(url)?;
+            let resp = self.http.get(url).call().map_err(image_fetch_error)?;
             let mime = resp
                 .header("Content-Type")
                 .map(|h| {
@@ -295,7 +296,8 @@ impl State {
             ));
         };
         let id = self.upload_file(&mime, &data)?;
-        {
+        // Cache only short http(s) URLs: a data URL is unique per request and can be megabytes long.
+        if url.len() <= 2048 {
             let mut cache = self.uploads.lock().unwrap();
             // A convenience cache, not a store: keep it from growing without limit over a long uptime.
             if cache.len() >= 256 {
@@ -400,6 +402,109 @@ fn upstream_error(what: &str, e: ureq::Error) -> (u16, String) {
             (502, format!("GigaChat ({what}): нет связи: {s}{hint}"))
         }
     }
+}
+
+/// An error while fetching an image from a URL: no response body is passed on (it may be an internal page).
+fn image_fetch_error(e: ureq::Error) -> (u16, String) {
+    match e {
+        ureq::Error::Status(code, _) => (502, format!("Картинка не скачалась: HTTP {code}")),
+        ureq::Error::Transport(t) => (502, format!("Картинка не скачалась: {t}")),
+    }
+}
+
+/// True for addresses the image fetcher must not touch: loopback, private, link-local, CGNAT, multicast.
+fn is_blocked_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || (o[0] == 100 && (o[1] & 0xC0) == 64)
+                || o[0] == 0
+        }
+        IpAddr::V6(v6) => {
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (v6.segments()[0] & 0xfe00) == 0xfc00
+                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                || v6
+                    .to_ipv4_mapped()
+                    .map(|v4| is_blocked_ip(IpAddr::V4(v4)))
+                    .unwrap_or(false)
+        }
+    }
+}
+
+/// Host and port of an http(s) URL (userinfo and path are dropped).
+fn url_host_port(url: &str) -> Option<(String, u16)> {
+    let (scheme, rest) = url.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return None;
+    }
+    let default_port = if scheme.eq_ignore_ascii_case("https") {
+        443
+    } else {
+        80
+    };
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let authority = authority.rsplit('@').next()?;
+    if let Some(stripped) = authority.strip_prefix('[') {
+        let (host, tail) = stripped.split_once(']')?;
+        let port = tail
+            .strip_prefix(':')
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(default_port);
+        Some((host.to_string(), port))
+    } else {
+        match authority.rsplit_once(':') {
+            Some((h, p)) if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) => {
+                Some((h.to_string(), p.parse().ok()?))
+            }
+            _ => Some((authority.to_string(), default_port)),
+        }
+    }
+}
+
+/// Refuses image URLs that point to localhost or a private network (checked after DNS resolution).
+fn check_public_host(url: &str) -> Result<(), (u16, String)> {
+    let Some((host, port)) = url_host_port(url) else {
+        return Err((400, "Плохой адрес картинки".to_string()));
+    };
+    if host.is_empty() || host.eq_ignore_ascii_case("localhost") {
+        return Err((
+            400,
+            "Адрес картинки ведёт на локальную сеть — отклонено".to_string(),
+        ));
+    }
+    let addrs = (host.as_str(), port).to_socket_addrs().map_err(|e| {
+        (
+            502,
+            format!("Картинка не скачалась: адрес {host} не разрешается: {e}"),
+        )
+    })?;
+    let mut any = false;
+    for a in addrs {
+        any = true;
+        if is_blocked_ip(a.ip()) {
+            return Err((
+                400,
+                "Адрес картинки ведёт на локальную или частную сеть — отклонено".to_string(),
+            ));
+        }
+    }
+    if !any {
+        return Err((
+            502,
+            format!("Картинка не скачалась: адрес {host} не разрешается"),
+        ));
+    }
+    Ok(())
 }
 
 // ---------- OpenAI → GigaChat ----------
@@ -557,7 +662,8 @@ fn to_openai(req: &Value) -> Value {
             o
         })
         .collect();
-    let mut body = json!({ "model": req["model"].as_str().unwrap_or("GigaChat"), "messages": out });
+    let mut body =
+        json!({ "model": req["model"].as_str().unwrap_or("GigaChat-2-Max"), "messages": out });
     for k in [
         "tools",
         "tool_choice",
@@ -679,7 +785,8 @@ fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
         );
     }
 
-    let mut body = json!({ "model": req["model"].as_str().unwrap_or("GigaChat"), "messages": out });
+    let mut body =
+        json!({ "model": req["model"].as_str().unwrap_or("GigaChat-2-Max"), "messages": out });
     let functions: Vec<Value> = req["tools"]
         .as_array()
         .into_iter()
@@ -1009,16 +1116,52 @@ fn header(k: &str, v: &str) -> tiny_http::Header {
     tiny_http::Header::from_bytes(k.as_bytes(), v.as_bytes()).unwrap()
 }
 
-/// CORS headers so browser pages on other localhost ports can call the server.
+// The Origin of the current request when CORS is allowed for it ("*" for requests without an Origin, which
+// are not browser cross-site calls). Set at the start of handle; each request runs in its own thread.
+thread_local! {
+    static CORS_ORIGIN: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// True for browser origins on this machine: `http(s)://localhost[:port]`, `127.0.0.1`, `[::1]`.
+/// Any other site (a page on the internet) must not use the user's GigaChat key through the browser.
+fn is_local_origin(origin: &str) -> bool {
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if let Some(v6) = authority.strip_prefix('[') {
+        match v6.split_once(']') {
+            Some((h, _)) => format!("[{h}]"),
+            None => return false,
+        }
+    } else {
+        authority.split(':').next().unwrap_or("").to_string()
+    };
+    matches!(host.as_str(), "localhost" | "127.0.0.1" | "[::1]")
+}
+
+/// CORS headers: for a local browser origin — that origin echoed back; for a non-browser request (no Origin) — `*`;
+/// for any other origin — none (the browser blocks the page's read of the response).
 fn cors_headers() -> Vec<tiny_http::Header> {
-    vec![
-        header("Access-Control-Allow-Origin", "*"),
+    let origin = CORS_ORIGIN.with(|c| c.borrow().clone());
+    let Some(origin) = origin else {
+        return Vec::new();
+    };
+    let mut v = vec![
+        header("Access-Control-Allow-Origin", &origin),
         header("Access-Control-Allow-Methods", "GET, POST, OPTIONS"),
         header(
             "Access-Control-Allow-Headers",
             "Content-Type, Authorization",
         ),
-    ]
+    ];
+    if origin != "*" {
+        v.push(header("Vary", "Origin"));
+    }
+    v
 }
 
 fn json_reply(status: u16, v: &Value) -> Reply {
@@ -1197,7 +1340,10 @@ fn chat(st: &Arc<State>, body: &[u8]) -> Reply {
         Ok(v) => v,
         Err((code, msg)) => return error_reply(code, &msg),
     };
-    let model = giga["model"].as_str().unwrap_or("GigaChat").to_string();
+    let model = giga["model"]
+        .as_str()
+        .unwrap_or("GigaChat-2-Max")
+        .to_string();
     if std::env::var("GIGACHAT_DEBUG")
         .map(|v| !v.is_empty() && v != "0")
         .unwrap_or(false)
@@ -1487,6 +1633,20 @@ const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
     let t = Instant::now();
+    // CORS is allowed only for pages on this machine (localhost / 127.0.0.1 / [::1]): a page on an arbitrary
+    // website must not spend the user's GigaChat key through the local server.
+    let origin = rq
+        .headers()
+        .iter()
+        .find(|h| h.field.equiv("Origin"))
+        .map(|h| h.value.as_str().to_string());
+    CORS_ORIGIN.with(|c| {
+        *c.borrow_mut() = match origin {
+            Some(o) if is_local_origin(&o) => Some(o),
+            Some(_) => None,
+            None => Some("*".to_string()),
+        }
+    });
     let method = rq.method().to_string();
     let path = rq
         .url()
@@ -1605,7 +1765,8 @@ fn run_server() {
     for slot in 1..=keystore::MAX_KEYS {
         let name = keystore::env_name(slot);
         let v = env(&name, "");
-        if !v.is_empty() && keys.get(slot).is_none() {
+        if !v.is_empty() {
+            // A set variable is the user's latest word for its slot.
             keys.set(slot, Some(v));
         }
     }
@@ -2040,6 +2201,68 @@ mod tests {
         let d = base64_decode(&"A".repeat(10_000)).unwrap();
         assert_eq!(d.len(), 7500);
         assert!(d.iter().all(|b| *b == 0));
+    }
+
+    #[test]
+    fn cors_only_for_local_origins() {
+        for ok in [
+            "http://localhost",
+            "http://localhost:3000",
+            "https://localhost:8443",
+            "http://127.0.0.1:8790",
+            "http://[::1]:5173",
+        ] {
+            assert!(is_local_origin(ok), "{ok}");
+        }
+        for bad in [
+            "https://evil.example",
+            "http://localhost.evil.example",
+            "http://127.0.0.1.evil.example",
+            "http://192.168.1.5",
+            "null",
+            "file:///c:/x.html",
+            "",
+        ] {
+            assert!(!is_local_origin(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn image_urls_to_private_hosts_are_refused() {
+        use std::net::IpAddr;
+        let parse = |s: &str| s.parse::<IpAddr>().unwrap();
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.0.1",
+            "172.16.5.4",
+            "169.254.1.1",
+            "0.0.0.0",
+            "100.64.0.1",
+            "::1",
+            "fe80::1",
+            "fc00::1",
+        ] {
+            assert!(is_blocked_ip(parse(ip)), "{ip}");
+        }
+        assert!(!is_blocked_ip(parse("8.8.8.8")));
+        assert!(!is_blocked_ip(parse("2606:4700:4700::1111")));
+        assert_eq!(
+            url_host_port("https://example.com/a b?x=1"),
+            Some(("example.com".to_string(), 443))
+        );
+        assert_eq!(
+            url_host_port("http://user:pw@example.com:8080/x"),
+            Some(("example.com".to_string(), 8080))
+        );
+        assert_eq!(
+            url_host_port("http://[::1]:5173/"),
+            Some(("::1".to_string(), 5173))
+        );
+        assert!(check_public_host("http://127.0.0.1/secret").is_err());
+        assert!(check_public_host("http://localhost:8790/healthz").is_err());
+        assert!(check_public_host("http://[::1]/x").is_err());
+        assert!(check_public_host("ftp://example.com/x").is_err());
     }
 
     #[test]

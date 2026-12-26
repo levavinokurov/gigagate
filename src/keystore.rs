@@ -180,14 +180,14 @@ mod dpapi {
     }
 
     unsafe fn take(out: DataBlob) -> Option<Vec<u8>> {
-        if out.pb_data.is_null() || out.cb_data == 0 {
+        if out.pb_data.is_null() {
             return None;
         }
         let data = std::slice::from_raw_parts(out.pb_data, out.cb_data as usize).to_vec();
         unsafe {
             LocalFree(out.pb_data as *mut c_void);
         }
-        Some(data)
+        (out.cb_data > 0).then_some(data)
     }
 
     pub fn protect(data: &[u8]) -> Option<Vec<u8>> {

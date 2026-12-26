@@ -234,9 +234,10 @@ fn autostart_enabled() -> bool {
 
 fn set_autostart(enabled: bool, exe: &Path) -> Result<(), String> {
     if enabled {
+        // The path goes into a PowerShell single-quoted string: a quote in it must be doubled.
+        let exe_ps = exe.display().to_string().replace('\'', "''");
         let value = format!(
-            "powershell.exe -WindowStyle Hidden -Command \"Start-Process '{}' -ArgumentList '--server' -WindowStyle Hidden\"",
-            exe.display()
+            "powershell.exe -WindowStyle Hidden -Command \"Start-Process '{exe_ps}' -ArgumentList '--server' -WindowStyle Hidden\""
         );
         let out = hidden("reg")
             .args([
@@ -270,8 +271,8 @@ fn set_autostart(enabled: bool, exe: &Path) -> Result<(), String> {
     }
 }
 
-/// Merges the encrypted store with the environment fallback, moves plain environment keys into the store and
-/// removes the plain copies once the store is known to contain every key.
+/// Merges the encrypted store with the environment keys: a variable that is set is the user's latest word, so it
+/// replaces the stored value of its slot, is saved into the store and then removed from the environment.
 fn load_keys() -> (keystore::Keys, bool, String) {
     let stored = keystore::load();
     let mut keys = stored.clone().unwrap_or_default();
@@ -279,9 +280,7 @@ fn load_keys() -> (keystore::Keys, bool, String) {
     for slot in 1..=keystore::MAX_KEYS {
         let name = keystore::env_name(slot);
         if let Some(v) = env_key(&name) {
-            if keys.get(slot).is_none() {
-                keys.set(slot, Some(v));
-            }
+            keys.set(slot, Some(v));
             from_env.push(name);
         }
     }
