@@ -31,7 +31,6 @@ jobs:
           Copy-Item install-autostart.ps1 package/
           Copy-Item uninstall-autostart.ps1 package/
           Copy-Item README.md package/
-          Copy-Item "ЗАПУСК.md" package/
           Copy-Item LICENSE package/
           Compress-Archive -Path package/* -DestinationPath "gigagate-${{ github.ref_name }}-windows.zip"
 
