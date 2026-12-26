@@ -67,7 +67,48 @@ struct State {
     /// Uploaded images: their URL (or data URL) → the file id GigaChat gave.
     uploads: Mutex<HashMap<String, String>>,
     /// The last /models answer and when it was got (ms), so clients polling it do not ask GigaChat every time.
-    models_cache: Mutex<Option<(u64, Value)>>,
+    models_cache: Mutex<Option<(u64, Arc<Value>)>>,
+}
+
+/// Per-request timing: how long the request waited for GigaChat's queue and for GigaChat itself, the rest is the
+/// program's own work (parsing, translating, sending). Kept in a thread-local because each request runs in its thread.
+#[derive(Default)]
+struct Timing {
+    queue_ns: u64,
+    upstream_ns: u64,
+}
+
+thread_local! {
+    static TIMING: RefCell<Timing> = RefCell::new(Timing::default());
+}
+
+fn timing_reset() {
+    TIMING.with(|t| *t.borrow_mut() = Timing::default());
+}
+
+fn timing_add(field: fn(&mut Timing) -> &mut u64, d: Duration) {
+    TIMING.with(|t| *field(&mut t.borrow_mut()) += d.as_nanos() as u64);
+}
+
+/// Marks the start of waiting for GigaChat (or its queue); the returned guard adds the elapsed time on drop.
+struct WaitGuard(fn(&mut Timing) -> &mut u64, Option<Instant>);
+
+impl WaitGuard {
+    fn new(field: fn(&mut Timing) -> &mut u64) -> Self {
+        WaitGuard(field, Some(Instant::now()))
+    }
+}
+
+impl Drop for WaitGuard {
+    fn drop(&mut self) {
+        if let Some(t) = self.1.take() {
+            timing_add(self.0, t.elapsed());
+        }
+    }
+}
+
+fn upstream_wait() -> WaitGuard {
+    WaitGuard::new(|t| &mut t.upstream_ns)
 }
 
 /// A chat request's turn at GigaChat; the next one goes when this is dropped (a stream holds it to its end).
@@ -75,11 +116,13 @@ struct Turn(Arc<State>);
 
 impl Turn {
     fn take(st: &Arc<State>) -> Turn {
+        let _wait = WaitGuard::new(|t| &mut t.queue_ns);
         let mut a = st.active.lock().unwrap();
         while *a >= st.cfg.concurrency {
             a = st.turn.wait(a).unwrap();
         }
         *a += 1;
+        drop(_wait);
         Turn(st.clone())
     }
 }
@@ -211,6 +254,7 @@ impl State {
         path: &str,
         body: Option<&Value>,
     ) -> Result<ureq::Response, (u16, String)> {
+        let _wait = upstream_wait();
         let url = format!("{}{}", self.cfg.api_url, path);
         let (mut renewed, mut fresh, mut busy) = (false, false, 0u32);
         loop {
@@ -299,8 +343,11 @@ impl State {
         // Cache only short http(s) URLs: a data URL is unique per request and can be megabytes long.
         if url.len() <= 2048 {
             let mut cache = self.uploads.lock().unwrap();
-            // A convenience cache, not a store: keep it from growing without limit over a long uptime.
-            if cache.len() >= 256 {
+            // A convenience cache, not a store: bound both the number of entries and their total size.
+            // (Counting characters is cheap and close enough to bytes for ASCII URLs.)
+            const MAX_UPLOAD_CACHE_BYTES: usize = 32 * 1024;
+            let total: usize = cache.keys().map(|k| k.len()).sum();
+            if cache.len() >= 64 || total >= MAX_UPLOAD_CACHE_BYTES {
                 cache.clear();
             }
             cache.insert(url.to_string(), id.clone());
@@ -310,6 +357,7 @@ impl State {
 
     /// POST /files as multipart/form-data; a refused token is renewed once.
     fn upload_file(&self, mime: &str, data: &[u8]) -> Result<String, (u16, String)> {
+        let _wait = upstream_wait();
         let boundary = format!("----gigachat{}", random_hex(12));
         let ext = match mime {
             "image/jpeg" => "jpg",
@@ -1073,7 +1121,12 @@ impl Read for Stream {
             self.out.clear();
             self.at = 0;
             self.line.clear();
-            if self.up.read_line(&mut self.line)? == 0 {
+            // Waiting for the next piece from GigaChat is upstream time, not the program's own.
+            let read = {
+                let _wait = upstream_wait();
+                self.up.read_line(&mut self.line)
+            };
+            if read? == 0 {
                 self.done = true;
                 self.out.extend_from_slice(b"data: [DONE]\n\n");
                 continue;
@@ -1210,7 +1263,8 @@ fn context_of(id: &str) -> u64 {
 /// How long the /models answer is served from memory before asking GigaChat again (ms).
 const MODELS_CACHE_MS: u64 = 5 * 60_000;
 
-fn models_value(st: &Arc<State>) -> Result<Value, (u16, String)> {
+/// The cached /models answer as a shared reference (no copy of the list on every call).
+fn models_value(st: &Arc<State>) -> Result<Arc<Value>, (u16, String)> {
     if let Some((at, v)) = st.models_cache.lock().unwrap().as_ref() {
         if now_ms().saturating_sub(*at) < MODELS_CACHE_MS {
             return Ok(v.clone());
@@ -1249,7 +1303,7 @@ fn models_value(st: &Arc<State>) -> Result<Value, (u16, String)> {
             o
         })
         .collect();
-    let out = json!({ "object": "list", "data": data });
+    let out = Arc::new(json!({ "object": "list", "data": data }));
     *st.models_cache.lock().unwrap() = Some((now_ms(), out.clone()));
     Ok(out)
 }
@@ -1485,7 +1539,10 @@ impl Read for ImageJson {
             }
             let mut tmp = [0u8; 3 * 1024 + 2];
             tmp[..self.carry_len].copy_from_slice(&self.carry[..self.carry_len]);
-            let n = self.up.read(&mut tmp[self.carry_len..])?;
+            let n = {
+                let _wait = upstream_wait();
+                self.up.read(&mut tmp[self.carry_len..])?
+            };
             self.out.clear();
             self.out_at = 0;
             if n == 0 {
@@ -1614,13 +1671,18 @@ fn embeddings(st: &Arc<State>, body: &[u8]) -> Reply {
 }
 
 /// Returns as many pages as possible from the process working set (Windows), so idle memory stays low.
+/// Returns idle memory to the system (Windows): compacts the process heap (freed blocks of a big request) and
+/// trims the working set, so the idle numbers stay low after large payloads.
 #[cfg(windows)]
 fn trim_working_set() {
     extern "system" {
         fn GetCurrentProcess() -> isize;
         fn SetProcessWorkingSetSize(h: isize, min: usize, max: usize) -> i32;
+        fn GetProcessHeap() -> *mut core::ffi::c_void;
+        fn HeapCompact(heap: *mut core::ffi::c_void, flags: u32) -> usize;
     }
     unsafe {
+        HeapCompact(GetProcessHeap(), 0);
         SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
     }
 }
@@ -1633,6 +1695,7 @@ const MAX_BODY_BYTES: u64 = 64 * 1024 * 1024;
 
 fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
     let t = Instant::now();
+    timing_reset();
     // CORS is allowed only for pages on this machine (localhost / 127.0.0.1 / [::1]): a page on an arbitrary
     // website must not spend the user's GigaChat key through the local server.
     let origin = rq
@@ -1692,9 +1755,30 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
         ("GET", "/healthz") | ("GET", "/health") => json_reply(200, &json!({ "ok": true })),
         _ => error_reply(404, &format!("Нет такого адреса: {method} {path}")),
     };
+    // The body is no longer needed once the reply is built (a streamed reply owns its own data): free it before
+    // sending, so a big request does not sit in memory for the whole stream.
+    drop(raw);
     let code = reply.status_code().0;
     let _ = rq.respond(reply);
-    eprintln!("{method} {path} → {code} ({} мс)", t.elapsed().as_millis());
+    let total = t.elapsed();
+    let (queue_ns, upstream_ns) = TIMING.with(|tm| {
+        let tm = tm.borrow();
+        (tm.queue_ns, tm.upstream_ns)
+    });
+    let total_ns = total.as_nanos() as u64;
+    let own_ns = total_ns.saturating_sub(queue_ns + upstream_ns);
+    let ms = |ns: u64| ns as f64 / 1_000_000.0;
+    if queue_ns + upstream_ns > 0 {
+        eprintln!(
+            "{method} {path} → {code} (всего {:.0} мс: GigaChat {:.0} мс, очередь {:.0} мс, своё {:.3} мс)",
+            ms(total_ns),
+            ms(upstream_ns),
+            ms(queue_ns),
+            ms(own_ns)
+        );
+    } else {
+        eprintln!("{method} {path} → {code} ({:.0} мс)", ms(total_ns));
+    }
     trim_working_set();
 }
 
@@ -1902,7 +1986,7 @@ fn run_server() {
             uploads: Mutex::new(HashMap::new()),
             models_cache: Mutex::new(None),
         });
-        std::thread::spawn(move || serve(server, st));
+        spawn_small(move || serve(server, st));
     }
     if started == 0 {
         eprintln!("Ни один порт не удалось занять — выйти.");
@@ -1926,11 +2010,22 @@ fn run_server() {
     }
 }
 
+/// Stack size of the request and server threads: they do only shallow work (JSON, TLS), so 256 KiB is plenty and
+/// the default 1–2 MiB reserved stack per thread is not wasted (10 keys × server thread + one thread per request).
+const THREAD_STACK: usize = 256 * 1024;
+
+/// Spawns a thread with a small stack (the program may handle many threads; virtual memory stays low).
+fn spawn_small<F: FnOnce() + Send + 'static>(f: F) {
+    let _ = std::thread::Builder::new()
+        .stack_size(THREAD_STACK)
+        .spawn(f);
+}
+
 /// Accepts requests on one server, each in its own thread.
 fn serve(server: tiny_http::Server, st: Arc<State>) {
     for rq in server.incoming_requests() {
         let st = st.clone();
-        std::thread::spawn(move || handle(&st, rq));
+        spawn_small(move || handle(&st, rq));
     }
 }
 
