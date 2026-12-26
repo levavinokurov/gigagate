@@ -112,10 +112,20 @@ fn truncate_chars(s: &str, max_chars: usize) -> &str {
     }
 }
 
+fn hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for &x in bytes {
+        s.push(HEX[(x >> 4) as usize] as char);
+        s.push(HEX[(x & 15) as usize] as char);
+    }
+    s
+}
+
 fn random_hex(n: usize) -> String {
     let mut b = vec![0u8; n];
     let _ = getrandom::getrandom(&mut b);
-    b.iter().map(|x| format!("{x:02x}")).collect()
+    hex(&b)
 }
 
 /// A random UUID v4 (GigaChat's RqUID).
@@ -124,7 +134,7 @@ fn uuid4() -> String {
     let _ = getrandom::getrandom(&mut b);
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
-    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    let h = hex(&b);
     format!(
         "{}-{}-{}-{}-{}",
         &h[0..8],
@@ -208,8 +218,9 @@ impl State {
                 .request(method, &url)
                 .set("Authorization", &format!("Bearer {token}"))
                 .set("Accept", "application/json");
+            // `&Value` serializes as is: no deep clone of the whole request (images included) on every call.
             let r = match body {
-                Some(b) => req.send_json(b.clone()),
+                Some(b) => req.send_json(b),
                 None => req.call(),
             };
             match r {
@@ -488,7 +499,8 @@ fn result_json(content: &Value) -> String {
 
 /// The request for an OpenAI-compatible endpoint (api.aistudio.giga.chat): tools and messages go as they are.
 fn to_openai(req: &Value) -> Value {
-    let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+    let empty: Vec<Value> = Vec::new();
+    let msgs = req["messages"].as_array().unwrap_or(&empty);
     let out: Vec<Value> = msgs
         .iter()
         .map(|m| {
@@ -547,10 +559,11 @@ fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
     if st.map(|s| s.cfg.openai_compat).unwrap_or(false) {
         return Ok(to_openai(req));
     }
-    let msgs = req["messages"].as_array().cloned().unwrap_or_default();
+    let empty: Vec<Value> = Vec::new();
+    let msgs = req["messages"].as_array().unwrap_or(&empty);
     // Tool call id → its function's name (a tool's result names the function in GigaChat).
     let mut names: Map<String, Value> = Map::new();
-    for m in &msgs {
+    for m in msgs {
         for c in m["tool_calls"].as_array().into_iter().flatten() {
             if let (Some(id), Some(n)) = (c["id"].as_str(), c["function"]["name"].as_str()) {
                 names.insert(id.to_string(), Value::String(n.to_string()));
@@ -569,7 +582,8 @@ fn to_giga(req: &Value, st: Option<&State>) -> Result<Value, (u16, String)> {
             "system" | "developer" => system.push(text_of(&m["content"])),
             "assistant" => {
                 let text = text_of(&m["content"]);
-                let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
+                let empty_calls: Vec<Value> = Vec::new();
+                let calls = m["tool_calls"].as_array().unwrap_or(&empty_calls);
                 if calls.is_empty() {
                     out.push(json!({ "role": "assistant", "content": text }));
                     continue;
@@ -898,6 +912,8 @@ struct Stream {
     up: BufReader<Box<dyn Read + Send + Sync>>,
     out: Vec<u8>,
     at: usize,
+    /// Reused line buffer: one allocation per stream instead of one per SSE line.
+    line: String,
     done: bool,
     id: String,
     model: String,
@@ -915,13 +931,13 @@ impl Read for Stream {
             }
             self.out.clear();
             self.at = 0;
-            let mut line = String::new();
-            if self.up.read_line(&mut line)? == 0 {
+            self.line.clear();
+            if self.up.read_line(&mut self.line)? == 0 {
                 self.done = true;
                 self.out.extend_from_slice(b"data: [DONE]\n\n");
                 continue;
             }
-            let line = line.trim_end();
+            let line = self.line.trim_end();
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
@@ -939,8 +955,10 @@ impl Read for Stream {
             } else {
                 chunk_from_giga(&v, &self.id, &self.model, &mut self.role_sent)
             };
-            self.out
-                .extend_from_slice(format!("data: {c}\n\n").as_bytes());
+            // Serialize straight into the output buffer: no temporary String per chunk.
+            self.out.extend_from_slice(b"data: ");
+            let _ = serde_json::to_writer(&mut self.out, &c);
+            self.out.extend_from_slice(b"\n\n");
         }
         let n = (self.out.len() - self.at).min(buf.len());
         buf[..n].copy_from_slice(&self.out[self.at..self.at + n]);
@@ -1038,8 +1056,8 @@ fn models(st: &Arc<State>) -> Reply {
     json_reply(200, &out)
 }
 
-fn chat(st: &Arc<State>, body: &str) -> Reply {
-    let req: Value = match serde_json::from_str(body) {
+fn chat(st: &Arc<State>, body: &[u8]) -> Reply {
+    let req: Value = match serde_json::from_slice(body) {
         Ok(v) => v,
         Err(e) => return error_reply(400, &format!("Тело запроса — не JSON: {e}")),
     };
@@ -1067,6 +1085,7 @@ fn chat(st: &Arc<State>, body: &str) -> Reply {
             up: BufReader::new(resp.into_reader()),
             out: Vec::new(),
             at: 0,
+            line: String::new(),
             done: false,
             id: format!("chatcmpl-{}", random_hex(12)),
             model,
@@ -1113,7 +1132,9 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
         .to_string();
     // Read as bytes: a body that is not UTF-8 (a console in another code page) must not come out empty.
     // One byte over the limit is read to tell "exactly at the limit" from "over it".
-    let mut raw = Vec::new();
+    // Pre-sized from Content-Length: a large body is not reallocated while it is read.
+    let cap = rq.body_length().unwrap_or(0).min(MAX_BODY_BYTES as usize);
+    let mut raw = Vec::with_capacity(cap);
     let _ = rq
         .as_reader()
         .take(MAX_BODY_BYTES + 1)
@@ -1123,10 +1144,10 @@ fn handle(st: &Arc<State>, mut rq: tiny_http::Request) {
         eprintln!("{method} {path} → 413 ({} мс)", t.elapsed().as_millis());
         return;
     }
-    let body = String::from_utf8_lossy(&raw).into_owned();
+    // Parsed straight from bytes: no extra copy of the whole body (up to 64 MB with pictures).
     let reply = match (method.as_str(), path.as_str()) {
         ("GET", "/v1/models") | ("GET", "/models") => models(st),
-        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => chat(st, &body),
+        ("POST", "/v1/chat/completions") | ("POST", "/chat/completions") => chat(st, &raw),
         ("GET", "") | ("GET", "/v1") => {
             json_reply(200, &json!({ "ok": true, "service": "gigachat-openai" }))
         }
@@ -1627,6 +1648,7 @@ mod tests {
                 as Box<dyn Read + Send + Sync>),
             out: Vec::new(),
             at: 0,
+            line: String::new(),
             done: false,
             id: "x".into(),
             model: "m".into(),
