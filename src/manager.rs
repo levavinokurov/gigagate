@@ -60,6 +60,7 @@ struct App {
     status: Vec<bool>,
 }
 
+#[derive(Clone, PartialEq, Eq)]
 struct Line {
     text: String,
     color: Color,
@@ -731,11 +732,21 @@ fn open_path(path: &Path) -> bool {
 fn run_tui(mut app: App) -> io::Result<()> {
     let mut out = io::stdout();
     terminal::enable_raw_mode()?;
-    execute!(out, EnterAlternateScreen, Hide, EnableBracketedPaste)?;
+    execute!(
+        out,
+        EnterAlternateScreen,
+        Clear(ClearType::All),
+        Hide,
+        EnableBracketedPaste
+    )?;
+    // The last frame on screen: the next frame redraws only the lines that changed, so moving the
+    // selection does not clear and repaint the whole screen (that was the flicker).
+    let mut shown: Vec<Line> = Vec::new();
+    let mut shown_width = 0u16;
     let mut dirty = true;
     let result = loop {
         if dirty {
-            if let Err(e) = draw(&app, &mut out) {
+            if let Err(e) = draw(&app, &mut out, &mut shown, &mut shown_width) {
                 break Err(e);
             }
             dirty = false;
@@ -875,30 +886,50 @@ fn handle_paste(app: &mut App, text: &str) {
     }
 }
 
-fn draw(app: &App, out: &mut impl Write) -> io::Result<()> {
+fn draw(
+    app: &App,
+    out: &mut impl Write,
+    shown: &mut Vec<Line>,
+    shown_width: &mut u16,
+) -> io::Result<()> {
     let (w, h) = terminal::size()?;
     let lines = match app.screen {
         Screen::Main => main_lines(app, w),
         Screen::Log { scroll } => log_lines(app, w, h, scroll),
         Screen::KeyInput { which, ref buf } => key_lines(app, w, which, buf),
     };
-    queue!(out, MoveTo(0, 0), Clear(ClearType::All))?;
-    for (i, line) in lines.iter().take(h as usize).enumerate() {
-        queue!(out, MoveTo(0, i as u16))?;
-        if line.reverse {
-            queue!(out, SetAttribute(Attribute::Reverse))?;
-        }
-        if line.bold {
-            queue!(out, SetAttribute(Attribute::Bold))?;
-        }
-        queue!(
-            out,
-            SetForegroundColor(line.color),
-            Print(fit(&line.text, w)),
-            ResetColor,
-            SetAttribute(Attribute::Reset)
-        )?;
+    let rows = h as usize;
+    // A new width (or the first frame) invalidates every line: the saved text may be cut differently.
+    if w != *shown_width {
+        shown.clear();
+        *shown_width = w;
     }
+    // Everything goes into one buffer and is written at once: the terminal never shows a half-drawn frame.
+    let mut buf: Vec<u8> = Vec::new();
+    for i in 0..rows {
+        let new = lines.get(i);
+        if new == shown.get(i) {
+            continue;
+        }
+        queue!(buf, MoveTo(0, i as u16), Clear(ClearType::CurrentLine))?;
+        if let Some(line) = new {
+            if line.reverse {
+                queue!(buf, SetAttribute(Attribute::Reverse))?;
+            }
+            if line.bold {
+                queue!(buf, SetAttribute(Attribute::Bold))?;
+            }
+            queue!(
+                buf,
+                SetForegroundColor(line.color),
+                Print(fit(&line.text, w)),
+                ResetColor,
+                SetAttribute(Attribute::Reset)
+            )?;
+        }
+    }
+    *shown = lines.into_iter().take(rows).collect();
+    out.write_all(&buf)?;
     out.flush()
 }
 
