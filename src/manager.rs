@@ -206,13 +206,21 @@ pub fn run(args: &[String]) -> io::Result<()> {
 
 fn make_app(root: PathBuf, exe: PathBuf, log: PathBuf) -> App {
     let (keys, store_loaded, message) = load_keys();
+    // First run on a new device: no keys and no message from the store — put the cursor on «Задать ключ»
+    // so the program is usable at once, without hunting through the menu.
+    let fresh = !keys.any() && message.is_empty();
     let mut app = App {
         root,
         exe,
         log,
         screen: Screen::Main,
-        sel: 0,
-        message,
+        sel: if fresh { 5 } else { 0 },
+        message: if fresh {
+            "Ключей пока нет — выберите «Задать ключ» и вставьте ключ из личного кабинета GigaChat."
+                .to_string()
+        } else {
+            message
+        },
         keys,
         store_loaded,
         autostart: autostart_enabled(),
@@ -366,16 +374,24 @@ fn env_key(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
-/// The project directory when the program sits in target\release or target\debug.
+/// The project directory when the program sits in target\release, target\debug or dist.
+///
+/// `dist` is only treated as a build folder when its parent really looks like the project root
+/// (has Cargo.toml or README.md): a standalone copy of the exe in some arbitrary dist\ keeps
+/// working next to its own files.
 pub(crate) fn project_root(exe_dir: &Path) -> PathBuf {
-    let profile = exe_dir.file_name().and_then(|n| n.to_str());
-    if matches!(profile, Some("release") | Some("debug")) {
-        if let Some(target) = exe_dir.parent() {
-            if target.file_name().and_then(|n| n.to_str()) == Some("target") {
-                if let Some(root) = target.parent() {
-                    return root.to_path_buf();
-                }
-            }
+    let dir_name = exe_dir.file_name().and_then(|n| n.to_str());
+    let candidate = match dir_name {
+        Some("release") | Some("debug") => exe_dir
+            .parent()
+            .filter(|t| t.file_name().and_then(|n| n.to_str()) == Some("target"))
+            .and_then(|t| t.parent()),
+        Some("dist") => exe_dir.parent(),
+        _ => None,
+    };
+    if let Some(root) = candidate {
+        if root.join("Cargo.toml").is_file() || root.join("README.md").is_file() {
+            return root.to_path_buf();
         }
     }
     exe_dir.to_path_buf()
@@ -583,12 +599,23 @@ impl App {
                 }
             }
             7 => {
-                open_path(&self.root);
-                self.message = "Открываю папку проекта.".to_string();
+                self.message = if open_path(&self.root) {
+                    "Открываю папку проекта.".to_string()
+                } else {
+                    format!("Папка не найдена: {}", self.root.display())
+                };
             }
             8 => {
-                open_path(&self.root.join("README.md"));
-                self.message = "Открываю README.".to_string();
+                // The README lives in the project folder, or next to the exe when the program is copied
+                // alone to another device; a missing file must not pop up a Windows error.
+                let readme = readme_path(&self.root, &self.exe);
+                self.message = match readme {
+                    Some(p) if open_path(&p) => "Открываю README.".to_string(),
+                    _ => {
+                        open_path(&self.root);
+                        "README.md не найден — открыл папку программы.".to_string()
+                    }
+                };
             }
             9 => return true,
             _ => {}
@@ -677,7 +704,20 @@ fn health(port: u16) -> bool {
     text.starts_with("HTTP/1.1 200") && text.contains("\"ok\":true")
 }
 
-fn open_path(path: &Path) {
+/// The README to open: in the project folder first, then next to the exe (a copy on another device).
+fn readme_path(root: &Path, exe: &Path) -> Option<PathBuf> {
+    let exe_dir = exe.parent().unwrap_or(root);
+    [root.join("README.md"), exe_dir.join("README.md")]
+        .into_iter()
+        .find(|p| p.is_file())
+}
+
+/// Opens a file or a folder with the shell. Returns false when the path does not exist (nothing is spawned, so
+/// Windows does not show its own «cannot find…» dialog).
+fn open_path(path: &Path) -> bool {
+    if !path.exists() {
+        return false;
+    }
     if path.is_dir() {
         let _ = hidden("explorer").arg(path).spawn();
     } else {
@@ -685,6 +725,7 @@ fn open_path(path: &Path) {
             .args(["/C", "start", "", &path.to_string_lossy()])
             .spawn();
     }
+    true
 }
 
 fn run_tui(mut app: App) -> io::Result<()> {
@@ -1032,7 +1073,57 @@ fn canonical(c: char) -> char {
 
 #[cfg(test)]
 mod tests {
-    use super::canonical;
+    use super::{canonical, project_root, readme_path};
+    use std::fs;
+
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("gigagate-test-{}-{}", std::process::id(), tag));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn project_root_skips_build_folders() {
+        let base = temp_dir("root");
+        fs::write(base.join("Cargo.toml"), "").unwrap();
+        let dist = base.join("dist");
+        let release = base.join("target").join("release");
+        let debug = base.join("target").join("debug");
+        fs::create_dir_all(&dist).unwrap();
+        fs::create_dir_all(&release).unwrap();
+        fs::create_dir_all(&debug).unwrap();
+        assert_eq!(project_root(&dist), base);
+        assert_eq!(project_root(&release), base);
+        assert_eq!(project_root(&debug), base);
+        // A plain folder next to the exe stays the project folder.
+        assert_eq!(project_root(&base), base);
+        // A standalone dist\ without a project (no Cargo.toml / README.md) next to it is used as is.
+        let lone_base = temp_dir("lone");
+        let lone = lone_base.join("dist");
+        fs::create_dir_all(&lone).unwrap();
+        assert_eq!(project_root(&lone), lone);
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&lone_base);
+    }
+
+    #[test]
+    fn readme_is_found_in_project_or_next_to_exe() {
+        let base = temp_dir("readme");
+        let exe_dir = base.join("dist");
+        fs::create_dir_all(&exe_dir).unwrap();
+        let exe = exe_dir.join("gigagate.exe");
+        // Nothing anywhere → None (the panel opens the folder instead of spawning a missing file).
+        assert_eq!(readme_path(&base, &exe), None);
+        // README next to the exe only (a copy on another device without the project layout).
+        fs::write(exe_dir.join("README.md"), "").unwrap();
+        assert_eq!(readme_path(&base, &exe), Some(exe_dir.join("README.md")));
+        // README in the project folder wins.
+        fs::write(base.join("README.md"), "").unwrap();
+        assert_eq!(readme_path(&base, &exe), Some(base.join("README.md")));
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn wasd_works_in_both_layouts() {
