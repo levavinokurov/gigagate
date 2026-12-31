@@ -210,7 +210,7 @@ fn make_app(root: PathBuf, exe: PathBuf, log: PathBuf) -> App {
     // First run on a new device: no keys and no message from the store — put the cursor on «Задать ключ»
     // so the program is usable at once, without hunting through the menu.
     let fresh = !keys.any() && message.is_empty();
-    let mut app = App {
+    App {
         root,
         exe,
         log,
@@ -225,10 +225,10 @@ fn make_app(root: PathBuf, exe: PathBuf, log: PathBuf) -> App {
         keys,
         store_loaded,
         autostart: autostart_enabled(),
+        // Ports are probed by the panel's background thread after the first frame is on screen, so
+        // the interface appears at once instead of waiting for ten connection timeouts.
         status: vec![false; keystore::MAX_KEYS],
-    };
-    app.refresh();
-    app
+    }
 }
 
 const RUN_KEY: &str = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Run";
@@ -336,8 +336,9 @@ fn print_status(root: &Path, exe: &Path, log: &Path) {
     println!("gigagate {}", env!("CARGO_PKG_VERSION"));
     println!("Проект: {}", root.display());
     println!("Программа: {}", exe.display());
+    let alive = probe_all();
     for slot in 1..=keystore::MAX_KEYS {
-        let alive = health(port_of(slot));
+        let alive = alive[slot - 1];
         if keys.get(slot).is_some() || alive || slot <= 2 {
             println!("Порт {}: {}", port_of(slot), dot(alive));
         }
@@ -432,20 +433,15 @@ pub(crate) fn set_utf8_console() {
 pub(crate) fn set_utf8_console() {}
 
 impl App {
+    /// Synchronous probe of all ports (used by the start/stop/test actions). Checks run in parallel:
+    /// on Windows a connection to a closed localhost port waits for the timeout, so ten ports one after
+    /// another took up to 4 seconds.
     fn refresh(&mut self) {
-        for slot in 1..=keystore::MAX_KEYS {
-            self.status[slot - 1] = health(port_of(slot));
-        }
+        self.status = probe_all();
     }
 
     fn any_running(&self) -> bool {
         self.status.iter().any(|s| *s)
-    }
-
-    fn tick(&mut self) -> bool {
-        let old = self.status.clone();
-        self.refresh();
-        old != self.status
     }
 
     fn start(&mut self) -> String {
@@ -687,9 +683,22 @@ impl App {
     }
 }
 
+/// Probes all key ports at once, so the slowest check (a closed port on Windows waits for its timeout)
+/// sets the total time instead of the sum of ten checks.
+fn probe_all() -> Vec<bool> {
+    let handles: Vec<_> = (1..=keystore::MAX_KEYS)
+        .map(|slot| std::thread::spawn(move || health(port_of(slot))))
+        .collect();
+    handles
+        .into_iter()
+        .map(|h| h.join().unwrap_or(false))
+        .collect()
+}
+
 fn health(port: u16) -> bool {
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(400)) else {
+    // Localhost answers in under a millisecond; a short timeout keeps a closed port cheap.
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_millis(150)) else {
         return false;
     };
     let _ = s.set_read_timeout(Some(Duration::from_millis(600)));
@@ -743,20 +752,42 @@ fn run_tui(mut app: App) -> io::Result<()> {
     // selection does not clear and repaint the whole screen (that was the flicker).
     let mut shown: Vec<Line> = Vec::new();
     let mut shown_width = 0u16;
+    // Port status is probed in the background: the UI loop never blocks on a TCP timeout, so keys
+    // pressed right after launch are handled and drawn at once.
+    let (probe_tx, probe_rx) = std::sync::mpsc::channel::<Vec<bool>>();
+    std::thread::spawn(move || loop {
+        if probe_tx.send(probe_all()).is_err() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(700));
+    });
     let mut dirty = true;
     let result = loop {
+        let mut latest = None;
+        while let Ok(status) = probe_rx.try_recv() {
+            latest = Some(status);
+        }
+        if let Some(status) = latest {
+            if status != app.status {
+                app.status = status;
+                dirty = true;
+            }
+        }
         if dirty {
             if let Err(e) = draw(&app, &mut out, &mut shown, &mut shown_width) {
                 break Err(e);
             }
             dirty = false;
         }
-        if event::poll(Duration::from_millis(800))? {
+        if event::poll(Duration::from_millis(100))? {
             match event::read()? {
                 Event::Key(k) if matches!(k.kind, KeyEventKind::Press | KeyEventKind::Repeat) => {
                     if handle_key(&mut app, k) {
                         break Ok(());
                     }
+                    // An action (start/stop/test) refreshes the status itself; drop probes that were
+                    // taken before it so they cannot flash the old state back.
+                    while probe_rx.try_recv().is_ok() {}
                     dirty = true;
                 }
                 Event::Paste(text) => {
@@ -766,8 +797,6 @@ fn run_tui(mut app: App) -> io::Result<()> {
                 Event::Resize(_, _) => dirty = true,
                 _ => {}
             }
-        } else if matches!(app.screen, Screen::Main) && app.tick() {
-            dirty = true;
         }
     };
     execute!(out, DisableBracketedPaste, LeaveAlternateScreen, Show)?;

@@ -1,6 +1,6 @@
 [package]
 name = "gigagate"
-version = "1.0.7"
+version = "1.0.8"
 edition = "2021"
 description = "A tiny Windows gateway that makes the GigaChat API OpenAI-compatible: one exe, no Python/Docker, ~10 MB RAM"
 
